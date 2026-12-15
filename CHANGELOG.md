@@ -1,4 +1,10 @@
-# Changelog
+bu# Changelog
+
+## 0.1.2 - 2026-12-15
+
+### Changed
+
+- Package is a third of the size (220 KB packed, was 680 KB): entry points share code under `dist/chunks/`, and declaration maps are no longer shipped. Import paths and API are unchanged
 
 ## 0.1.1 - 2026-11-19
 
