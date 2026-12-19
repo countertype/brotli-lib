@@ -2,7 +2,7 @@
 
 [![npm version](https://img.shields.io/npm/v/brotli-lib)](https://www.npmjs.com/package/brotli-lib)
 
-TypeScript Brotli encoder and decoder
+The fastest TypeScript Brotli encoder and decoder
 
 ## Install
 
@@ -75,20 +75,19 @@ FONT mode uses distance coding parameters optimized for transformed font data. I
 
 |  | brotli-lib | brotli.js | Google decode.ts |
 |--|------------|-----------|---------------|
-| Speed (vs Google) | 1.3x | 0.6x | 1x |
+| Speed (vs Google) | 1.6x | 0.6x | 1x |
 | Custom dictionary | yes | no | yes |
-| Compressed static dict | yes | yes | no |
 
 Decode times (Apple M2 Max, Node 22):
 
 | File | brotli-lib | brotli.js | Google decode.ts |
 |------|------------|-----------|---------------|
-| enc-ttf (305 KB) | 2.3 ms | 5.0 ms | 3.0 ms |
-| enc-otf (253 KB) | 2.2 ms | 4.7 ms | 2.8 ms |
-| enc-var-ttf (788 KB) | 5.7 ms | 12.6 ms | 7.4 ms |
-| noto-tc (7 MB) | 46 ms | 99 ms | 60 ms |
+| enc-ttf (305 KB) | 1.8 ms | 5.0 ms | 3.0 ms |
+| enc-otf (253 KB) | 1.7 ms | 4.7 ms | 2.8 ms |
+| enc-var-ttf (788 KB) | 4.6 ms | 12.6 ms | 7.4 ms |
+| noto-tc (7 MB) | 37 ms | 99 ms | 60 ms |
 
-2x faster than brotli.js, ~30% faster than Google's JS decoder. Node's native `zlib.brotliDecompressSync` is faster still: on these files it takes 1.4 to 1.5 ms, 3.9 ms and 33 ms, so warm decode here costs about 1.4 to 1.6 times native. The first call in a process also pays JIT warm-up (about 25 ms for a 300 KB font)
+2.7x faster than brotli.js, 1.6x faster than Google's JS decoder. Node's native `zlib.brotliDecompressSync` is faster still: on these files it takes 1.4 ms, 1.4 ms, 3.9 ms and 33 ms, so warm decode here costs about 1.2 to 1.3 times native. The first call in a process also pays JIT warm-up: about 13 ms for a 300 KB font, 54 ms for the 7 MB one, under 2 ms for a few KB of HTML
 
 Run `npm run bench` to reproduce
 
@@ -115,12 +114,12 @@ Tiny inputs are much faster than native at any quality, since there is no bindin
 
 | Import | Export size (gzip) |
 |--------|--------------------|
-| `brotli-lib/decode` | 67 KB |
-| `brotli-lib/encode` | 103 KB |
+| `brotli-lib/decode` | 73 KB |
+| `brotli-lib/encode` | 96 KB |
 | `brotli-lib/encode-no-dict` | 31 KB |
-| `brotli-lib` | 102 KB |
+| `brotli-lib` | 109 KB |
 
-The 122 KB static dictionary is compressed to 52 KB and bootstrapped at runtime (à la Devon Govett's brotli.js). The encoder matches against the dictionary too, so `brotli-lib/encode` carries it along with the decoder that unpacks it; importing both costs nothing extra
+The 122 KB static dictionary is nearly all valid UTF-8, so it ships as a string and is turned back into bytes by `TextEncoder` on first use, with the 23 bytes that are not valid UTF-8 patched in afterwards. That takes a fraction of a millisecond; unpacking a brotli-compressed copy with the decoder itself took 12 to 20 ms on the first decode that touched the dictionary. The string is 60 KB of the gzip sizes above and 31 KB under brotli, where the compressed copy was 52 KB under either. The encoder matches against the dictionary too and shares the one copy; it no longer needs the decoder to read it
 
 `brotli-lib/encode-no-dict` is the same encoder and API with dictionary matching left out. Its output is ordinary brotli that any decoder reads. What it gives up, measured against `brotli-lib/encode`:
 
