@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.2.0 - 2026-12-18
+
+### Speed
+
+- Decoder
+  - First decode in a process about 2x faster: 28 ms to 13 ms for a 300 KB font, 117 ms to 54 ms for a 7 MB one, 11.5 ms to 1.7 ms for a few KB of HTML
+  - Warm decode 1.1 to 1.3x faster, 3 to 70x on highly repetitive data
+  - A 1-byte result takes 0.9 µs, was 6.4 µs
+  - Input read in place, output written to one flat buffer, rare cases handled outside the command loop, literal context carried in the Huffman tables
+
+### Fixes
+
+- Decoder
+  - Custom dictionaries: references that stopped short of the dictionary's end were rejected, and recent distances went wrong after a reference that reused the last distance
+  - A damaged stream could hang the decoder
+  - A damaged stream whose header gave its size could decode without error. End-of-stream padding is now checked on every decode
+
+### Changed
+
+- The static dictionary ships as text and is rebuilt with `TextEncoder` on first use (under 1 ms), instead of brotli-compressed and unpacked by the decoder (12 to 20 ms). `brotli-lib/decode` is 73 KB gzipped, was 67 KB, and 42 KB under brotli, was 63 KB. `brotli-lib/encode` is 96 KB gzipped, was 103 KB, and no longer includes the decoder
+- Bytes after the end of a stream are ignored, as the reference decoder does. Before, they were rejected or accepted depending on the stream
+- Inputs over 2 GB are rejected
+- Error codes for some damaged streams differ
+
 ## 0.1.2 - 2026-12-15
 
 ### Changed
