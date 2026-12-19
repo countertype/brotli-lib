@@ -1,49 +1,51 @@
-// Brotli static dictionary, stored compressed
+// The brotli static dictionary, as bytes
 
-import { compressedDictionary } from './dictionary-bin'
+import { dictionaryText, dictionaryPatches, dictionarySize } from './dictionary-bin'
 
-let _dictionary: Uint8Array | null = null
-let _decoder: ((data: Uint8Array) => Uint8Array) | null = null
+let dictionary: Uint8Array | null = null
 
-function base64ToUint8Array(base64: string): Uint8Array {
-  const binary = atob(base64)
-  const bytes = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) {
-    bytes[i] = binary.charCodeAt(i)
-  }
-  return bytes
-}
-
-export function setDecoder(decoder: (data: Uint8Array) => Uint8Array): void {
-  _decoder = decoder
-}
-
-export function getDictionary(): Uint8Array {
-  if (_dictionary === null) {
-    if (_decoder === null) {
-      throw new Error('Dictionary decoder not initialized')
+// Only reached where TextEncoder is missing
+function encodeUtf8(text: string): Uint8Array {
+  const out = new Uint8Array(text.length * 3)
+  let at = 0
+  for (let i = 0; i < text.length; i++) {
+    let c = text.charCodeAt(i)
+    if (c >= 0xD800 && c < 0xDC00 && i + 1 < text.length) {
+      c = 0x10000 + ((c - 0xD800) << 10) + (text.charCodeAt(++i) - 0xDC00)
     }
-    const compressed = base64ToUint8Array(compressedDictionary)
-    _dictionary = _decoder(compressed)
+    if (c < 0x80) {
+      out[at++] = c
+    } else if (c < 0x800) {
+      out[at++] = 0xC0 | (c >> 6)
+      out[at++] = 0x80 | (c & 63)
+    } else if (c < 0x10000) {
+      out[at++] = 0xE0 | (c >> 12)
+      out[at++] = 0x80 | ((c >> 6) & 63)
+      out[at++] = 0x80 | (c & 63)
+    } else {
+      out[at++] = 0xF0 | (c >> 18)
+      out[at++] = 0x80 | ((c >> 12) & 63)
+      out[at++] = 0x80 | ((c >> 6) & 63)
+      out[at++] = 0x80 | (c & 63)
+    }
   }
-  return _dictionary
+  return out.slice(0, at)
 }
 
-export const offsetsByLength = new Uint32Array([
-  0, 0, 0, 0, 0, 4096, 9216, 21504, 35840, 44032,
-  53248, 63488, 74752, 87040, 93696, 100864, 104704, 106752, 108928, 113536,
-  115968, 118528, 119872, 121280, 122016,
-])
-
-export const sizeBitsByLength = new Uint8Array([
-  0, 0, 0, 0, 10, 10, 11, 11, 10, 10,
-  10, 10, 10, 9, 9, 8, 7, 7, 8, 7,
-  7, 6, 6, 5, 5,
-])
-
-export const minDictionaryWordLength = 4
-export const maxDictionaryWordLength = 24
-
-export function init(): void {
-  getDictionary()
+// Built on first use
+export function getDictionary(): Uint8Array {
+  if (dictionary === null) {
+    const bytes = typeof TextEncoder === 'function'
+      ? new TextEncoder().encode(dictionaryText)
+      : encodeUtf8(dictionaryText)
+    // Wrong length means the script was not read as UTF-8
+    if (bytes.length !== dictionarySize) {
+      throw new Error('Brotli dictionary is damaged: this script was not loaded as UTF-8')
+    }
+    for (let i = 0; i < dictionaryPatches.length; i += 2) {
+      bytes[dictionaryPatches[i]] = dictionaryPatches[i + 1]
+    }
+    dictionary = bytes
+  }
+  return dictionary
 }
