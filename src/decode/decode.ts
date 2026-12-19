@@ -1,6 +1,5 @@
 // Brotli decoding
 
-import * as BrotliDictionary from './dictionary'
 import { brotliDecode as engineDecode, peekDecodedSize } from './engine'
 
 // Reads uncompressed size from first metablock header
@@ -37,7 +36,7 @@ export function brotliDecode(
   // Try to pre-allocate output buffer if size is known
   if (output_size === undefined) {
     const estimatedSize = peekDecodedSize(buffer)
-    // -1 means multiple metablocks, let chunked decoder handle it
+    // -1 means multiple metablocks: the engine grows its output as they arrive
     if (estimatedSize > 0) {
       output_size = estimatedSize
     }
@@ -51,7 +50,8 @@ export function brotliDecode(
 
   const decoded = engineDecode(buffer, { 
     customDictionary: customDictionary,
-    outputSize: output_size
+    outputSize: output_size,
+    maxOutputSize: maxOutputSize
   })
 
   // Header can lie about size
@@ -63,6 +63,3 @@ export function brotliDecode(
 
   return decoded
 }
-
-// Dictionary is brotli-compressed; register decoder for bootstrap
-BrotliDictionary.setDecoder(brotliDecode)

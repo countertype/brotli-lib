@@ -5,12 +5,16 @@
    See file LICENSE for detail or copy at https://opensource.org/licenses/MIT
 */
 
-import { compressedDictionary } from './dictionary-bin';
+import { getDictionary } from './dictionary';
 
 interface BrotliDecodeOptions {
   customDictionary?: Uint8Array | Int8Array | null;
   outputSize?: number;
+  maxOutputSize?: number;
 }
+
+// Huffman entry: length << 24 | value. A root entry longer than 8 bits holds
+// the offset of its second-level table
 
 const MAX_HUFFMAN_TABLE_SIZE: Int32Array = Int32Array.from([256, 402, 436, 468, 500, 534, 566, 598, 630, 662, 694, 726, 758, 790, 822, 854, 886, 920, 952, 984, 1016, 1048, 1080]);
 const CODE_LENGTH_CODE_ORDER: Int32Array = Int32Array.from([1, 2, 3, 4, 0, 5, 17, 6, 16, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
@@ -21,12 +25,21 @@ const BLOCK_LENGTH_OFFSET: Int32Array = Int32Array.from([1, 5, 9, 13, 17, 25, 33
 const BLOCK_LENGTH_N_BITS: Int32Array = Int32Array.from([2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 6, 6, 7, 8, 9, 10, 11, 12, 13, 24]);
 const INSERT_LENGTH_N_BITS: Int16Array = Int16Array.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x04, 0x04, 0x05, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x0C, 0x0E, 0x18]);
 const COPY_LENGTH_N_BITS: Int16Array = Int16Array.from([0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x02, 0x02, 0x03, 0x03, 0x04, 0x04, 0x05, 0x05, 0x06, 0x07, 0x08, 0x09, 0x0A, 0x18]);
-const CMD_LOOKUP = new Int16Array(2816);
+// Per command code:
+//   CMD_A = distance context << 16 | copy extra bits << 8 | insert extra bits
+//   CMD_B = copy length base << 16 | insert length base
+// A negative distance context means the command reuses the last distance
+const CMD_A = new Int32Array(704);
+const CMD_B = new Int32Array(704);
 {
-  unpackCommandLookupTable(CMD_LOOKUP);
+  unpackCommandLookupTable(CMD_A, CMD_B);
 }
 const IS_LITTLE_ENDIAN = new Uint16Array(new Uint8Array([1, 0]).buffer)[0] === 1;
-// Pre-allocated scratch buffers — avoids per-call GC pressure
+// Zero padding after the input, so reads just past the end stay in bounds
+const INPUT_PAD_HALVES = 96;
+// Furthest a valid stream can leave the reader past the input
+const INPUT_OVERRUN_HALVES = 4;
+// Scratch buffers, shared by every decode
 const _scratchCount = new Int32Array(16);
 const _scratchOffset = new Int32Array(16);
 const _scratchSorted = new Int32Array(1080); // max from MAX_HUFFMAN_TABLE_SIZE
@@ -36,6 +49,28 @@ const _scratchCodeLengths = new Int32Array(1080); // readSimpleHuffmanCode / rea
 const _scratchSymbols = new Int32Array(4); // readSimpleHuffmanCode
 const _scratchMtf = new Int32Array(256); // inverseMoveToFrontTransform
 const _scratchCtxMapTable = new Int32Array(1081); // decodeContextMap (max tableSize + 1)
+const _scratchWord = new Uint8Array(64); // a transformed dictionary word
+// Symbol to table value: itself, except for literals
+const IDENTITY = new Int32Array(1080);
+for (let i = 0; i < 1080; ++i) {
+  IDENTITY[i] = i;
+}
+const EMPTY_I32 = new Int32Array(0);
+const EMPTY_U8 = new Uint8Array(0);
+const EMPTY_I8 = new Int8Array(0);
+const EMPTY_I16 = new Int16Array(0);
+const EMPTY_VIEW = new DataView(EMPTY_U8.buffer);
+
+// Why decodeCommands returned. Negative values are error codes
+const X_BUDGET = 0;
+const X_DONE = 1;
+const X_CMD_SWITCH = 2;
+const X_LIT_SWITCH = 3;
+const X_DIST_SWITCH = 4;
+const X_LONG_EXTRA = 5;
+const X_DICT = 6;
+const X_COPY = 7;
+
 function log2floor(i: number): number {
   let result: number = -1;
   let step = 16;
@@ -53,7 +88,7 @@ function log2floor(i: number): number {
 function calculateDistanceAlphabetSize(npostfix: number, ndirect: number, maxndistbits: number): number {
   return 16 + ndirect + 2 * (maxndistbits << npostfix);
 }
-function calculateDistanceAlphabetLimit(s: State, maxDistance: number, npostfix: number, ndirect: number): number {
+function calculateDistanceAlphabetLimit(s: State | null, maxDistance: number, npostfix: number, ndirect: number): number {
   if (maxDistance < ndirect + (2 << npostfix)) {
     return makeError(s, -23);
   }
@@ -62,7 +97,8 @@ function calculateDistanceAlphabetLimit(s: State, maxDistance: number, npostfix:
   const group: number = ((ndistbits - 1) << 1) | ((offset >> ndistbits) & 1);
   return ((group - 1) << npostfix) + (1 << npostfix) + ndirect + 16;
 }
-function unpackCommandLookupTable(cmdLookup: Int16Array): void {
+const MAX_DISTANCE_ALPHABET_LIMIT: number = calculateDistanceAlphabetLimit(null, 0x7FFFFFFC, 3, 120);
+function unpackCommandLookupTable(cmdA: Int32Array, cmdB: Int32Array): void {
   const insertLengthOffsets = new Int32Array(24);
   const copyLengthOffsets = new Int32Array(24);
   copyLengthOffsets[0] = 2;
@@ -81,11 +117,8 @@ function unpackCommandLookupTable(cmdLookup: Int16Array): void {
     const copyCode: number = (((0x26244 >> (rangeIdx * 2)) & 0x3) << 3) | (cmdCode & 7);
     const copyLengthOffset: number = copyLengthOffsets[copyCode];
     const distanceContext: number = distanceContextOffset + Math.min(copyLengthOffset, 5) - 2;
-    const index: number = cmdCode * 4;
-    cmdLookup[index] = INSERT_LENGTH_N_BITS[insertCode] | (COPY_LENGTH_N_BITS[copyCode] << 8);
-    cmdLookup[index + 1] = insertLengthOffsets[insertCode];
-    cmdLookup[index + 2] = copyLengthOffsets[copyCode];
-    cmdLookup[index + 3] = distanceContext;
+    cmdA[cmdCode] = (distanceContext << 16) | (COPY_LENGTH_N_BITS[copyCode] << 8) | INSERT_LENGTH_N_BITS[insertCode];
+    cmdB[cmdCode] = (copyLengthOffset << 16) | insertLengthOffsets[insertCode];
   }
 }
 function decodeWindowBits(s: State): number {
@@ -122,70 +155,25 @@ function decodeWindowBits(s: State): number {
   }
   return 17;
 }
-// Reserved for streaming API - exported for future use
-export function enableEagerOutput(s: State): number {
-  if (s.runningState !== 1) {
-    return makeError(s, -24);
-  }
-  s.isEager = 1;
-  return 0;
-}
-
-// Reserved for large window extension - exported for future use
-export function enableLargeWindow(s: State): number {
-  if (s.runningState !== 1) {
-    return makeError(s, -24);
-  }
-  s.isLargeWindow = 1;
-  return 0;
-}
-function attachDictionaryChunk(s: State, data: Uint8Array | Int8Array): number {
-  if (s.runningState !== 1) {
-    return makeError(s, -24);
-  }
+function attachDictionaryChunk(s: State, data: Uint8Array | Int8Array): void {
   if (s.cdNumChunks === 0) {
     s.cdChunks = new Array(16);
     s.cdChunkOffsets = new Int32Array(16);
     s.cdBlockBits = -1;
   }
   if (s.cdNumChunks === 15) {
-    return makeError(s, -27);
+    makeError(s, -27);
   }
   s.cdChunks[s.cdNumChunks] = data;
   s.cdNumChunks++;
   s.cdTotalSize += data.length;
   s.cdChunkOffsets[s.cdNumChunks] = s.cdTotalSize;
-  return 0;
 }
-function initState(s: State): number {
-  if (s.runningState !== 0) {
-    return makeError(s, -26);
+// Fails once the reader is too far past the input
+function checkInput(s: State): void {
+  if (s.halfOffset > s.halfLimit) {
+    makeError(s, -16);
   }
-  s.blockTrees = new Int32Array(3091);
-  s.blockTrees[0] = 7;
-  s.distRbIdx = 3;
-  let result: number = calculateDistanceAlphabetLimit(s, 0x7FFFFFFC, 3, 120);
-  if (result < 0) {
-    return result;
-  }
-  const maxDistanceAlphabetLimit: number = result;
-  s.distExtraBits = new Int8Array(maxDistanceAlphabetLimit);
-  s.distOffset = new Int32Array(maxDistanceAlphabetLimit);
-  result = initBitReader(s);
-  if (result < 0) {
-    return result;
-  }
-  s.runningState = 1;
-  return 0;
-}
-function close(s: State): number {
-  if (s.runningState === 0) {
-    return makeError(s, -25);
-  }
-  if (s.runningState > 0) {
-    s.runningState = 11;
-  }
-  return 0;
 }
 function decodeVarLenUnsignedByte(s: State): number {
   if (s.bitOffset >= 16) {
@@ -201,7 +189,7 @@ function decodeVarLenUnsignedByte(s: State): number {
   }
   return 0;
 }
-function decodeMetaBlockLength(s: State): number {
+function decodeMetaBlockLength(s: State): void {
   if (s.bitOffset >= 16) {
     s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
     s.bitOffset -= 16;
@@ -211,17 +199,17 @@ function decodeMetaBlockLength(s: State): number {
   s.isUncompressed = 0;
   s.isMetadata = 0;
   if ((s.inputEnd !== 0) && readFewBits(s, 1) !== 0) {
-    return 0;
+    return;
   }
   const sizeNibbles: number = readFewBits(s, 2) + 4;
   if (sizeNibbles === 7) {
     s.isMetadata = 1;
     if (readFewBits(s, 1) !== 0) {
-      return makeError(s, -6);
+      makeError(s, -6);
     }
     const sizeBytes: number = readFewBits(s, 2);
     if (sizeBytes === 0) {
-      return 0;
+      return;
     }
     for (let i = 0; i < sizeBytes; ++i) {
       if (s.bitOffset >= 16) {
@@ -230,7 +218,7 @@ function decodeMetaBlockLength(s: State): number {
       }
       const bits: number = readFewBits(s, 8);
       if (bits === 0 && i + 1 === sizeBytes && sizeBytes > 1) {
-        return makeError(s, -8);
+        makeError(s, -8);
       }
       s.metaBlockLength += bits << (i * 8);
     }
@@ -242,7 +230,7 @@ function decodeMetaBlockLength(s: State): number {
       }
       const bits: number = readFewBits(s, 4);
       if (bits === 0 && i + 1 === sizeNibbles && sizeNibbles > 4) {
-        return makeError(s, -8);
+        makeError(s, -8);
       }
       s.metaBlockLength += bits << (i * 4);
     }
@@ -251,24 +239,21 @@ function decodeMetaBlockLength(s: State): number {
   if (s.inputEnd === 0) {
     s.isUncompressed = readFewBits(s, 1);
   }
-  return 0;
 }
 function readSymbol(tableGroup: Int32Array, tableIdx: number, s: State): number {
   let offset: number = tableGroup[tableIdx];
   const v: number = s.accumulator32 >>> s.bitOffset;
   offset += v & 0xFF;
   const e0: number = tableGroup[offset];
-  const bits: number = e0 >> 16;
-  const sym: number = e0 & 0xFFFF;
+  const bits: number = e0 >>> 24;
   if (bits <= 8) {
     s.bitOffset += bits;
-    return sym;
+    return e0 & 0xFFFF;
   }
-  offset += sym;
-  const mask: number = (1 << bits) - 1;
-  offset += (v & mask) >>> 8;
+  offset += e0 & 0xFFFF;
+  offset += (v & ((1 << bits) - 1)) >>> 8;
   const e1: number = tableGroup[offset];
-  s.bitOffset += (e1 >> 16) + 8;
+  s.bitOffset += (e1 >>> 24) + 8;
   return e1 & 0xFFFF;
 }
 function readBlockLength(tableGroup: Int32Array, tableIdx: number, s: State): number {
@@ -289,19 +274,21 @@ function moveToFront(v: Int32Array, index: number): void {
   v.copyWithin(1, 0, index);
   v[0] = value;
 }
-function inverseMoveToFrontTransform(v: Int8Array, vLen: number): void {
+function inverseMoveToFrontTransform(v: Uint8Array, vLen: number): void {
   const mtf: Int32Array = _scratchMtf;
   for (let i = 0; i < 256; ++i) {
     mtf[i] = i;
   }
   for (let i = 0; i < vLen; ++i) {
-    const index: number = v[i] & 0xFF;
+    const index: number = v[i];
     v[i] = mtf[index];
     if (index !== 0) {
       moveToFront(mtf, index);
     }
   }
 }
+// Reads one tree's code lengths and tallies them in _scratchCount. Returns
+// one past the last symbol read
 function readHuffmanCodeLengths(codeLengthCodeLengths: Int32Array, numSymbols: number, codeLengths: Int32Array, s: State): number {
   let symbol = 0;
   let prevCodeLen = 8;
@@ -310,35 +297,30 @@ function readHuffmanCodeLengths(codeLengthCodeLengths: Int32Array, numSymbols: n
   let space = 32768;
   const table: Int32Array = _scratchHCLTable;
   const tableIdx = 32;
-  buildHuffmanTable(table, tableIdx, 5, codeLengthCodeLengths, 18);
-  // Runs once per symbol of every Huffman tree in the header, so the bit-reader
-  // state is worth holding in locals
+  countCodeLengths(codeLengthCodeLengths, 18);
+  buildHuffmanTable(table, tableIdx, 5, codeLengthCodeLengths, 18, IDENTITY, 0);
+  const count: Int32Array = _scratchCount;
+  count.fill(0);
+  // Hot: bit-reader state held in locals
   let _bo: number = s.bitOffset;
   let _ac: number = s.accumulator32;
   let _ho: number = s.halfOffset;
   const _sb: Int16Array = s.shortBuffer;
-  while (symbol < numSymbols && space > 0) {
-    if (_ho > 2030) {
-      s.halfOffset = _ho;
-      const result: number = readMoreInput(s);
-      if (result < 0) {
-        s.bitOffset = _bo;
-        s.accumulator32 = _ac;
-        return result;
-      }
-      _ho = s.halfOffset;
-    }
+  // At most two halfwords per pass, so reads stay inside the padding
+  const hoStop: number = s.halfLimit;
+  while (symbol < numSymbols && space > 0 && _ho <= hoStop) {
     if (_bo >= 16) {
       _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
       _bo -= 16;
     }
     const p: number = (_ac >>> _bo) & 31;
     const entry: number = table[p];
-    _bo += entry >> 16;
+    _bo += entry >>> 24;
     const codeLen: number = entry & 0xFFFF;
     if (codeLen < 16) {
       repeat = 0;
       codeLengths[symbol++] = codeLen;
+      count[codeLen]++;
       if (codeLen !== 0) {
         prevCodeLen = codeLen;
         space -= 32768 >> codeLen;
@@ -366,13 +348,13 @@ function readHuffmanCodeLengths(codeLengthCodeLengths: Int32Array, numSymbols: n
       _bo += extraBits;
       const repeatDelta: number = repeat - oldRepeat;
       if (symbol + repeatDelta > numSymbols) {
-        s.bitOffset = _bo;
-        s.accumulator32 = _ac;
-        s.halfOffset = _ho;
-        return makeError(s, -2);
+        makeError(s, -2);
       }
-      codeLengths.fill(repeatCodeLen, symbol, symbol + repeatDelta);
-      symbol += repeatDelta;
+      const repeatEnd: number = symbol + repeatDelta;
+      while (symbol < repeatEnd) {
+        codeLengths[symbol++] = repeatCodeLen;
+      }
+      count[repeatCodeLen] += repeatDelta;
       if (repeatCodeLen !== 0) {
         space -= repeatDelta << (15 - repeatCodeLen);
       }
@@ -381,23 +363,22 @@ function readHuffmanCodeLengths(codeLengthCodeLengths: Int32Array, numSymbols: n
   s.bitOffset = _bo;
   s.accumulator32 = _ac;
   s.halfOffset = _ho;
+  checkInput(s);
   if (space !== 0) {
-    return makeError(s, -18);
+    makeError(s, -18);
   }
-  codeLengths.fill(0, symbol, numSymbols);
-  return 0;
+  return symbol;
 }
-function checkDupes(s: State, symbols: Int32Array, length: number): number {
+function checkDupes(s: State, symbols: Int32Array, length: number): void {
   for (let i = 0; i < length - 1; ++i) {
     for (let j: number = i + 1; j < length; ++j) {
       if (symbols[i] === symbols[j]) {
-        return makeError(s, -7);
+        makeError(s, -7);
       }
     }
   }
-  return 0;
 }
-function readSimpleHuffmanCode(alphabetSizeMax: number, alphabetSizeLimit: number, tableGroup: Int32Array, tableIdx: number, s: State): number {
+function readSimpleHuffmanCode(alphabetSizeMax: number, alphabetSizeLimit: number, tableGroup: Int32Array, tableIdx: number, s: State, symMap: Int32Array, mapOff: number): number {
   const codeLengths: Int32Array = _scratchCodeLengths;
   codeLengths.fill(0, 0, alphabetSizeLimit);
   const symbols: Int32Array = _scratchSymbols;
@@ -410,14 +391,11 @@ function readSimpleHuffmanCode(alphabetSizeMax: number, alphabetSizeLimit: numbe
     }
     const symbol: number = readFewBits(s, maxBits);
     if (symbol >= alphabetSizeLimit) {
-      return makeError(s, -15);
+      makeError(s, -15);
     }
     symbols[i] = symbol;
   }
-  const result: number = checkDupes(s, symbols, numSymbols);
-  if (result < 0) {
-    return result;
-  }
+  checkDupes(s, symbols, numSymbols);
   let histogramId: number = numSymbols;
   if (numSymbols === 4) {
     histogramId += readFewBits(s, 1);
@@ -450,9 +428,10 @@ function readSimpleHuffmanCode(alphabetSizeMax: number, alphabetSizeLimit: numbe
     default:
       break;
   }
-  return buildHuffmanTable(tableGroup, tableIdx, 8, codeLengths, alphabetSizeLimit);
+  countCodeLengths(codeLengths, alphabetSizeLimit);
+  return buildHuffmanTable(tableGroup, tableIdx, 8, codeLengths, alphabetSizeLimit, symMap, mapOff);
 }
-function readComplexHuffmanCode(alphabetSizeLimit: number, skip: number, tableGroup: Int32Array, tableIdx: number, s: State): number {
+function readComplexHuffmanCode(alphabetSizeLimit: number, skip: number, tableGroup: Int32Array, tableIdx: number, s: State, symMap: Int32Array, mapOff: number): number {
   // readHuffmanCodeLengths writes every index in [0, alphabetSizeLimit), so
   // there is nothing to pre-fill
   const codeLengths: Int32Array = _scratchCodeLengths;
@@ -479,39 +458,25 @@ function readComplexHuffmanCode(alphabetSizeLimit: number, skip: number, tableGr
     }
   }
   if (space !== 0 && numCodes !== 1) {
-    return makeError(s, -4);
+    makeError(s, -4);
   }
-  const result: number = readHuffmanCodeLengths(codeLengthCodeLengths, alphabetSizeLimit, codeLengths, s);
-  if (result < 0) {
-    return result;
-  }
-  return buildHuffmanTable(tableGroup, tableIdx, 8, codeLengths, alphabetSizeLimit);
+  const used: number = readHuffmanCodeLengths(codeLengthCodeLengths, alphabetSizeLimit, codeLengths, s);
+  return buildHuffmanTable(tableGroup, tableIdx, 8, codeLengths, used, symMap, mapOff);
 }
-function readHuffmanCode(alphabetSizeMax: number, alphabetSizeLimit: number, tableGroup: Int32Array, tableIdx: number, s: State): number {
-  if (s.halfOffset > 2030) {
-    const result: number = readMoreInput(s);
-    if (result < 0) {
-      return result;
-    }
-  }
+function readHuffmanCode(alphabetSizeMax: number, alphabetSizeLimit: number, tableGroup: Int32Array, tableIdx: number, s: State, symMap: Int32Array, mapOff: number): number {
+  checkInput(s);
   if (s.bitOffset >= 16) {
     s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
     s.bitOffset -= 16;
   }
   const simpleCodeOrSkip: number = readFewBits(s, 2);
   if (simpleCodeOrSkip === 1) {
-    return readSimpleHuffmanCode(alphabetSizeMax, alphabetSizeLimit, tableGroup, tableIdx, s);
+    return readSimpleHuffmanCode(alphabetSizeMax, alphabetSizeLimit, tableGroup, tableIdx, s, symMap, mapOff);
   }
-  return readComplexHuffmanCode(alphabetSizeLimit, simpleCodeOrSkip, tableGroup, tableIdx, s);
+  return readComplexHuffmanCode(alphabetSizeLimit, simpleCodeOrSkip, tableGroup, tableIdx, s, symMap, mapOff);
 }
-function decodeContextMap(contextMapSize: number, contextMap: Int8Array, s: State): number {
-  let result: number;
-  if (s.halfOffset > 2030) {
-    result = readMoreInput(s);
-    if (result < 0) {
-      return result;
-    }
-  }
+function decodeContextMap(contextMapSize: number, contextMap: Uint8Array, s: State): number {
+  checkInput(s);
   const numTrees: number = decodeVarLenUnsignedByte(s) + 1;
   if (numTrees === 1) {
     contextMap.fill(0, 0, contextMapSize);
@@ -533,18 +498,10 @@ function decodeContextMap(contextMapSize: number, contextMap: Int8Array, s: Stat
   // This slot holds the table's offset. The scratch array is shared, and a
   // larger table from an earlier map leaves an entry here
   table[tableIdx] = 0;
-  result = readHuffmanCode(alphabetSize, alphabetSize, table, tableIdx, s);
-  if (result < 0) {
-    return result;
-  }
+  readHuffmanCode(alphabetSize, alphabetSize, table, tableIdx, s, IDENTITY, 0);
   let i = 0;
   while (i < contextMapSize) {
-    if (s.halfOffset > 2030) {
-      result = readMoreInput(s);
-      if (result < 0) {
-        return result;
-      }
-    }
+    checkInput(s);
     if (s.bitOffset >= 16) {
       s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
       s.bitOffset -= 16;
@@ -560,7 +517,7 @@ function decodeContextMap(contextMapSize: number, contextMap: Int8Array, s: Stat
       }
       let reps: number = (1 << code) + readFewBits(s, code);
       if (i + reps > contextMapSize) {
-        return makeError(s, -3);
+        makeError(s, -3);
       }
       contextMap.fill(0, i, i + reps);
       i += reps;
@@ -581,6 +538,7 @@ function decodeContextMap(contextMapSize: number, contextMap: Int8Array, s: Stat
 function decodeBlockTypeAndLength(s: State, treeType: number, numBlockTypes: number): number {
   const ringBuffers: Int32Array = s.rings;
   const offset: number = 4 + treeType * 2;
+  checkInput(s);
   if (s.bitOffset >= 16) {
     s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
     s.bitOffset -= 16;
@@ -604,20 +562,9 @@ function decodeBlockTypeAndLength(s: State, treeType: number, numBlockTypes: num
 function decodeLiteralBlockSwitch(s: State): void {
   s.literalBlockLength = decodeBlockTypeAndLength(s, 0, s.numLiteralBlockTypes);
   const literalBlockType: number = s.rings[5];
-  s.contextMapSlice = literalBlockType << 6;
-  s.literalTreeIdx = s.contextMap[s.contextMapSlice] & 0xFF;
-  const contextMode: number = s.contextModes[literalBlockType];
-  s.contextLookupOffset1 = contextMode << 9;
-  s.contextLookupOffset2 = s.contextLookupOffset1 + 256;
-}
-function buildContextTreeBase(s: State): void {
-  const ctb: Int32Array = s.contextTreeBase;
-  const cms: number = s.contextMapSlice;
-  const cm: Int8Array = s.contextMap;
-  const ltg: Int32Array = s.literalTreeGroup;
-  for (let ctx = 0; ctx < 64; ctx++) {
-    ctb[ctx] = ltg[cm[cms + ctx] & 0xFF];
-  }
+  s.ctbOff = literalBlockType << 6;
+  s.pkOff = s.contextModes[literalBlockType] << 8;
+  s.literalPlain = s.plainTypes[literalBlockType];
 }
 function decodeCommandBlockSwitch(s: State): void {
   s.commandBlockLength = decodeBlockTypeAndLength(s, 1, s.numCommandBlockTypes);
@@ -627,57 +574,41 @@ function decodeDistanceBlockSwitch(s: State): void {
   s.distanceBlockLength = decodeBlockTypeAndLength(s, 2, s.numDistanceBlockTypes);
   s.distContextMapSlice = s.rings[9] << 2;
 }
-function maybeReallocateRingBuffer(s: State): void {
-  let newSize: number = s.maxRingBufferSize;
-  if (newSize > s.expectedTotalSize) {
-    const minimalNewSize: number = s.expectedTotalSize;
-    while ((newSize >> 1) > minimalNewSize) {
-      newSize = newSize >> 1;
-    }
-    if ((s.inputEnd === 0) && newSize < 16384 && s.maxRingBufferSize >= 16384) {
-      newSize = 16384;
-    }
-  }
-  if (newSize <= s.ringBufferSize) {
+// Grows the output to hold `need` bytes: exactly that for the last metablock
+function ensureCapacity(s: State, need: number): void {
+  const out: Uint8Array = s.out;
+  if (need <= out.length) {
     return;
   }
-  const ringBufferSizeWithSlack: number = newSize + 37;
-  const newBuffer = new Uint8Array(ringBufferSizeWithSlack);
-  const oldBuffer = s.ringBuffer;
-  if (oldBuffer.length !== 0) {
-    newBuffer.set(oldBuffer.subarray(0, s.ringBufferSize), 0);
+  if (s.maxOutputSize >= 0 && need > s.maxOutputSize) {
+    throw new Error(`Decompressed size ${need} exceeds limit ${s.maxOutputSize}`);
   }
-  s.ringBuffer = newBuffer;
-  s.ringBufferSize = newSize;
+  let newSize: number = need;
+  if (s.inputEnd === 0) {
+    newSize = Math.max(need, out.length * 2, 1024);
+  }
+  const grown = new Uint8Array(newSize);
+  if (s.pos !== 0) {
+    grown.set(out.subarray(0, s.pos), 0);
+  }
+  s.out = grown;
+  s.outView = new DataView(grown.buffer);
 }
-function readNextMetablockHeader(s: State): number {
+function readNextMetablockHeader(s: State): void {
   if (s.inputEnd !== 0) {
-    s.nextRunningState = 10;
-    s.runningState = 12;
-    return 0;
+    s.runningState = 10;
+    return;
   }
-  s.literalTreeGroup = new Int32Array(0);
-  s.commandTreeGroup = new Int32Array(0);
-  s.distanceTreeGroup = new Int32Array(0);
-  let result: number;
-  if (s.halfOffset > 2030) {
-    result = readMoreInput(s);
-    if (result < 0) {
-      return result;
-    }
-  }
-  result = decodeMetaBlockLength(s);
-  if (result < 0) {
-    return result;
-  }
+  s.literalTreeGroup = EMPTY_I32;
+  s.commandTreeGroup = EMPTY_I32;
+  s.distanceTreeGroup = EMPTY_I32;
+  checkInput(s);
+  decodeMetaBlockLength(s);
   if ((s.metaBlockLength === 0) && (s.isMetadata === 0)) {
-    return 0;
+    return;
   }
   if ((s.isUncompressed !== 0) || (s.isMetadata !== 0)) {
-    result = jumpToByteBoundary(s);
-    if (result < 0) {
-      return result;
-    }
+    jumpToByteBoundary(s);
     if (s.isMetadata === 0) {
       s.runningState = 6;
     } else {
@@ -687,16 +618,9 @@ function readNextMetablockHeader(s: State): number {
     s.runningState = 3;
   }
   if (s.isMetadata !== 0) {
-    return 0;
+    return;
   }
-  s.expectedTotalSize += s.metaBlockLength;
-  if (s.expectedTotalSize > 1 << 30) {
-    s.expectedTotalSize = 1 << 30;
-  }
-  if (s.ringBufferSize < s.maxRingBufferSize) {
-    maybeReallocateRingBuffer(s);
-  }
-  return 0;
+  ensureCapacity(s, s.pos + s.metaBlockLength);
 }
 function readMetablockPartition(s: State, treeType: number, numBlockTypes: number): number {
   let offset: number = s.blockTrees[2 * treeType];
@@ -706,18 +630,10 @@ function readMetablockPartition(s: State, treeType: number, numBlockTypes: numbe
     return 1 << 28;
   }
   const blockTypeAlphabetSize: number = numBlockTypes + 2;
-  let result: number = readHuffmanCode(blockTypeAlphabetSize, blockTypeAlphabetSize, s.blockTrees, 2 * treeType, s);
-  if (result < 0) {
-    return result;
-  }
-  offset += result;
+  offset += readHuffmanCode(blockTypeAlphabetSize, blockTypeAlphabetSize, s.blockTrees, 2 * treeType, s, IDENTITY, 0);
   s.blockTrees[2 * treeType + 1] = offset;
   const blockLengthAlphabetSize = 26;
-  result = readHuffmanCode(blockLengthAlphabetSize, blockLengthAlphabetSize, s.blockTrees, 2 * treeType + 1, s);
-  if (result < 0) {
-    return result;
-  }
-  offset += result;
+  offset += readHuffmanCode(blockLengthAlphabetSize, blockLengthAlphabetSize, s.blockTrees, 2 * treeType + 1, s, IDENTITY, 0);
   s.blockTrees[2 * treeType + 2] = offset;
   return readBlockLength(s.blockTrees, 2 * treeType + 1, s);
 }
@@ -746,108 +662,136 @@ function calculateDistanceLut(s: State, alphabetSizeLimit: number): void {
     half = half ^ 1;
   }
 }
-function readMetablockHuffmanCodesAndContextMaps(s: State): number {
-  s.numLiteralBlockTypes = decodeVarLenUnsignedByte(s) + 1;
-  let result: number = readMetablockPartition(s, 0, s.numLiteralBlockTypes);
-  if (result < 0) {
-    return result;
-  }
-  s.literalBlockLength = result;
-  s.numCommandBlockTypes = decodeVarLenUnsignedByte(s) + 1;
-  result = readMetablockPartition(s, 1, s.numCommandBlockTypes);
-  if (result < 0) {
-    return result;
-  }
-  s.commandBlockLength = result;
-  s.numDistanceBlockTypes = decodeVarLenUnsignedByte(s) + 1;
-  result = readMetablockPartition(s, 2, s.numDistanceBlockTypes);
-  if (result < 0) {
-    return result;
-  }
-  s.distanceBlockLength = result;
-  if (s.halfOffset > 2030) {
-    result = readMoreInput(s);
-    if (result < 0) {
-      return result;
+// Fills s.ctb: (literal block type, context) to tree root. If block types
+// differ in context mode, the trees are copied once per mode
+function buildLiteralContexts(s: State, numLiteralTrees: number, groupUsed: number, uniformMode: boolean): void {
+  const numTypes: number = s.numLiteralBlockTypes;
+  const cm: Uint8Array = s.contextMap;
+  const modes: Int8Array = s.contextModes;
+  const ctb = new Int32Array(numTypes << 6);
+  let group: Int32Array = s.literalTreeGroup;
+  if (uniformMode) {
+    for (let i = 0; i < ctb.length; ++i) {
+      ctb[i] = group[cm[i]];
     }
+  } else {
+    const slotOfMode: number[] = [-1, -1, -1, -1];
+    let numSlots = 0;
+    for (let b = 0; b < numTypes; ++b) {
+      if (slotOfMode[modes[b]] < 0) {
+        slotOfMode[modes[b]] = numSlots++;
+      }
+    }
+    const plain: Int32Array = group;
+    group = new Int32Array(groupUsed * numSlots);
+    for (let mode = 0; mode < 4; ++mode) {
+      const slot: number = slotOfMode[mode];
+      if (slot < 0) {
+        continue;
+      }
+      const at: number = slot * groupUsed;
+      group.set(plain.subarray(0, groupUsed), at);
+      for (let t = 0; t < numLiteralTrees; ++t) {
+        const start: number = plain[t];
+        const end: number = t + 1 < numLiteralTrees ? plain[t + 1] : groupUsed;
+        for (let i: number = start; i < end; ++i) {
+          const e: number = plain[i];
+          // Root entries with a length over 8 are pointers, not symbols
+          if (i - start < 256 && (e >>> 24) > 8) {
+            continue;
+          }
+          group[at + i] = (e & 0x7F000000) | PK[(mode << 8) | (e & 0xFF)];
+        }
+      }
+    }
+    for (let b = 0; b < numTypes; ++b) {
+      const at: number = slotOfMode[modes[b]] * groupUsed;
+      for (let ctx = 0; ctx < 64; ++ctx) {
+        ctb[(b << 6) | ctx] = at + plain[cm[(b << 6) | ctx]];
+      }
+    }
+    s.literalTreeGroup = group;
   }
+  s.ctb = ctb;
+  // A block type whose contexts all select one tree needs no context at all
+  const plainTypes = new Uint8Array(numTypes);
+  for (let b = 0; b < numTypes; ++b) {
+    const first: number = ctb[b << 6];
+    let plain = 1;
+    for (let ctx = 1; ctx < 64; ++ctx) {
+      if (ctb[(b << 6) | ctx] !== first) {
+        plain = 0;
+        break;
+      }
+    }
+    plainTypes[b] = plain;
+  }
+  s.plainTypes = plainTypes;
+}
+function readMetablockHuffmanCodesAndContextMaps(s: State): void {
+  s.numLiteralBlockTypes = decodeVarLenUnsignedByte(s) + 1;
+  s.literalBlockLength = readMetablockPartition(s, 0, s.numLiteralBlockTypes);
+  s.numCommandBlockTypes = decodeVarLenUnsignedByte(s) + 1;
+  s.commandBlockLength = readMetablockPartition(s, 1, s.numCommandBlockTypes);
+  s.numDistanceBlockTypes = decodeVarLenUnsignedByte(s) + 1;
+  s.distanceBlockLength = readMetablockPartition(s, 2, s.numDistanceBlockTypes);
+  checkInput(s);
   if (s.bitOffset >= 16) {
     s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
     s.bitOffset -= 16;
   }
   s.distancePostfixBits = readFewBits(s, 2);
   s.numDirectDistanceCodes = readFewBits(s, 4) << s.distancePostfixBits;
-  s.contextModes = new Int8Array(s.numLiteralBlockTypes);
-  let i = 0;
-  while (i < s.numLiteralBlockTypes) {
-    const limit: number = Math.min(i + 96, s.numLiteralBlockTypes);
-    while (i < limit) {
-      if (s.bitOffset >= 16) {
-        s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
-        s.bitOffset -= 16;
-      }
-      s.contextModes[i] = readFewBits(s, 2);
-      i++;
+  const numLiteralBlockTypes: number = s.numLiteralBlockTypes;
+  const contextModes = new Int8Array(numLiteralBlockTypes);
+  s.contextModes = contextModes;
+  let uniformMode = true;
+  for (let i = 0; i < numLiteralBlockTypes; ++i) {
+    if ((i & 15) === 0) {
+      checkInput(s);
     }
-    if (s.halfOffset > 2030) {
-      result = readMoreInput(s);
-      if (result < 0) {
-        return result;
-      }
+    if (s.bitOffset >= 16) {
+      s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
+      s.bitOffset -= 16;
+    }
+    contextModes[i] = readFewBits(s, 2);
+    if (contextModes[i] !== contextModes[0]) {
+      uniformMode = false;
     }
   }
-  const contextMapLength: number = s.numLiteralBlockTypes << 6;
-  s.contextMap = new Int8Array(contextMapLength);
-  result = decodeContextMap(contextMapLength, s.contextMap, s);
-  if (result < 0) {
-    return result;
-  }
-  const numLiteralTrees: number = result;
-  s.trivialLiteralContext = 1;
-  for (let j = 0; j < contextMapLength; ++j) {
-    if (s.contextMap[j] !== j >> 6) {
-      s.trivialLiteralContext = 0;
-      break;
-    }
-  }
-  s.distContextMap = new Int8Array(s.numDistanceBlockTypes << 2);
-  result = decodeContextMap(s.numDistanceBlockTypes << 2, s.distContextMap, s);
-  if (result < 0) {
-    return result;
-  }
-  const numDistTrees: number = result;
+  const contextMapLength: number = numLiteralBlockTypes << 6;
+  s.contextMap = new Uint8Array(contextMapLength);
+  const numLiteralTrees: number = decodeContextMap(contextMapLength, s.contextMap, s);
+  const distContextMap = new Uint8Array(s.numDistanceBlockTypes << 2);
+  const numDistTrees: number = decodeContextMap(s.numDistanceBlockTypes << 2, distContextMap, s);
   s.literalTreeGroup = new Int32Array(huffmanTreeGroupAllocSize(256, numLiteralTrees));
-  result = decodeHuffmanTreeGroup(256, 256, numLiteralTrees, s, s.literalTreeGroup);
-  if (result < 0) {
-    return result;
-  }
+  // One context mode: trees are built with context bits in place. Otherwise
+  // built plain and expanded per mode
+  const literalUsed: number = decodeHuffmanTreeGroup(256, 256, numLiteralTrees, s, s.literalTreeGroup,
+      uniformMode ? PK : IDENTITY, uniformMode ? contextModes[0] << 8 : 0);
   s.commandTreeGroup = new Int32Array(huffmanTreeGroupAllocSize(704, s.numCommandBlockTypes));
-  result = decodeHuffmanTreeGroup(704, 704, s.numCommandBlockTypes, s, s.commandTreeGroup);
-  if (result < 0) {
-    return result;
-  }
+  decodeHuffmanTreeGroup(704, 704, s.numCommandBlockTypes, s, s.commandTreeGroup, IDENTITY, 0);
   let distanceAlphabetSizeMax: number = calculateDistanceAlphabetSize(s.distancePostfixBits, s.numDirectDistanceCodes, 24);
   let distanceAlphabetSizeLimit: number = distanceAlphabetSizeMax;
   if (s.isLargeWindow === 1) {
     distanceAlphabetSizeMax = calculateDistanceAlphabetSize(s.distancePostfixBits, s.numDirectDistanceCodes, 62);
-    result = calculateDistanceAlphabetLimit(s, 0x7FFFFFFC, s.distancePostfixBits, s.numDirectDistanceCodes);
-    if (result < 0) {
-      return result;
-    }
-    distanceAlphabetSizeLimit = result;
+    distanceAlphabetSizeLimit = calculateDistanceAlphabetLimit(s, 0x7FFFFFFC, s.distancePostfixBits, s.numDirectDistanceCodes);
   }
-  s.distanceTreeGroup = new Int32Array(huffmanTreeGroupAllocSize(distanceAlphabetSizeLimit, numDistTrees));
-  result = decodeHuffmanTreeGroup(distanceAlphabetSizeMax, distanceAlphabetSizeLimit, numDistTrees, s, s.distanceTreeGroup);
-  if (result < 0) {
-    return result;
+  const distanceTreeGroup = new Int32Array(huffmanTreeGroupAllocSize(distanceAlphabetSizeLimit, numDistTrees));
+  s.distanceTreeGroup = distanceTreeGroup;
+  decodeHuffmanTreeGroup(distanceAlphabetSizeMax, distanceAlphabetSizeLimit, numDistTrees, s, distanceTreeGroup, IDENTITY, 0);
+  // Maps (distance block type, distance context) to the root of its table
+  const dctb = new Int32Array(distContextMap.length);
+  for (let i = 0; i < dctb.length; ++i) {
+    dctb[i] = distanceTreeGroup[distContextMap[i]];
   }
+  s.dctb = dctb;
   calculateDistanceLut(s, distanceAlphabetSizeLimit);
-  s.contextMapSlice = 0;
+  buildLiteralContexts(s, numLiteralTrees, literalUsed, uniformMode);
+  s.ctbOff = 0;
+  s.pkOff = contextModes[0] << 8;
+  s.literalPlain = s.plainTypes[0];
   s.distContextMapSlice = 0;
-  s.contextLookupOffset1 = s.contextModes[0] * 512;
-  s.contextLookupOffset2 = s.contextLookupOffset1 + 256;
-  buildContextTreeBase(s);
-  s.literalTreeIdx = 0;
   s.commandTreeIdx = 0;
   s.rings[4] = 1;
   s.rings[5] = 0;
@@ -855,115 +799,110 @@ function readMetablockHuffmanCodesAndContextMaps(s: State): number {
   s.rings[7] = 0;
   s.rings[8] = 1;
   s.rings[9] = 0;
-  return 0;
 }
-function copyUncompressedData(s: State): number {
-  const ringBuffer = s.ringBuffer;
-  let result: number;
-  if (s.metaBlockLength <= 0) {
-    result = reload(s);
-    if (result < 0) {
-      return result;
-    }
-    s.runningState = 2;
-    return 0;
+// Input position of the next unread byte, valid on a byte boundary
+function inputBytePosition(s: State): number {
+  return (s.halfOffset << 1) - ((32 - s.bitOffset) >> 3);
+}
+// Restarts the bit reader at a byte position
+function seekInput(s: State, bytePos: number): void {
+  const sb: Int16Array = s.shortBuffer;
+  if ((bytePos & 1) !== 0) {
+    const ho: number = (bytePos + 1) >> 1;
+    s.accumulator32 = (sb[ho] << 16) | (s.bytes[bytePos] << 8);
+    s.halfOffset = ho + 1;
+    s.bitOffset = 8;
+  } else {
+    const ho: number = bytePos >> 1;
+    s.accumulator32 = (sb[ho + 1] << 16) | (sb[ho] & 0xFFFF);
+    s.halfOffset = ho + 2;
+    s.bitOffset = 0;
   }
-  const chunkLength: number = Math.min(s.ringBufferSize - s.pos, s.metaBlockLength);
-  result = copyRawBytes(s, ringBuffer, s.pos, chunkLength);
-  if (result < 0) {
-    return result;
+}
+function copyUncompressedData(s: State): void {
+  if ((s.bitOffset & 7) !== 0) {
+    makeError(s, -30);
   }
-  s.metaBlockLength -= chunkLength;
-  s.pos += chunkLength;
-  if (s.pos === s.ringBufferSize) {
-    s.nextRunningState = 6;
-    s.runningState = 12;
-    return 0;
+  const length: number = s.metaBlockLength;
+  const from: number = inputBytePosition(s);
+  if (from + length > s.tailBytes) {
+    makeError(s, -16);
   }
-  result = reload(s);
-  if (result < 0) {
-    return result;
-  }
+  s.out.set(s.bytes.subarray(from, from + length), s.pos);
+  s.pos += length;
+  s.metaBlockLength = 0;
+  seekInput(s, from + length);
   s.runningState = 2;
-  return 0;
 }
-function writeRingBuffer(s: State): number {
-  const toWrite: number = Math.min(s.outputLength - s.outputUsed, s.ringBufferBytesReady - s.ringBufferBytesWritten);
-  if (toWrite !== 0) {
-    s.output.set(s.ringBuffer.subarray(s.ringBufferBytesWritten, s.ringBufferBytesWritten + toWrite), s.outputOffset + s.outputUsed);
-    s.outputUsed += toWrite;
-    s.ringBufferBytesWritten += toWrite;
+function skipMetadata(s: State): void {
+  const from: number = inputBytePosition(s);
+  if (from + s.metaBlockLength > s.tailBytes) {
+    makeError(s, -16);
   }
-  if (s.outputUsed < s.outputLength) {
-    return 0;
-  }
-  return 2;
+  seekInput(s, from + s.metaBlockLength);
+  s.metaBlockLength = 0;
+  s.runningState = 2;
 }
 function huffmanTreeGroupAllocSize(alphabetSizeLimit: number, n: number): number {
   const maxTableSize: number = MAX_HUFFMAN_TABLE_SIZE[(alphabetSizeLimit + 31) >> 5];
   return n + n * maxTableSize;
 }
-function decodeHuffmanTreeGroup(alphabetSizeMax: number, alphabetSizeLimit: number, n: number, s: State, group: Int32Array): number {
+// Returns how much of the group the trees take up
+function decodeHuffmanTreeGroup(alphabetSizeMax: number, alphabetSizeLimit: number, n: number, s: State, group: Int32Array, symMap: Int32Array, mapOff: number): number {
   let next: number = n;
   for (let i = 0; i < n; ++i) {
     group[i] = next;
-    const result: number = readHuffmanCode(alphabetSizeMax, alphabetSizeLimit, group, i, s);
-    if (result < 0) {
-      return result;
-    }
-    next += result;
+    next += readHuffmanCode(alphabetSizeMax, alphabetSizeLimit, group, i, s, symMap, mapOff);
   }
-  return 0;
+  return next;
 }
-function calculateFence(s: State): number {
-  let result: number = s.ringBufferSize;
-  if (s.isEager !== 0) {
-    result = Math.min(result, s.ringBufferBytesWritten + s.outputLength - s.outputUsed);
-  }
-  return result;
-}
-function doUseDictionary(s: State, fence: number): number {
+// Distance past the start of the output: static or custom dictionary
+function doUseDictionary(s: State): void {
   if (s.distance > 0x7FFFFFFC) {
-    return makeError(s, -9);
+    makeError(s, -9);
   }
-  const address: number = s.distance - s.maxDistance - 1 - s.cdTotalSize;
+  const maxBackward: number = s.maxBackwardDistance;
+  const maxDistance: number = s.pos < maxBackward ? s.pos : maxBackward;
+  const address: number = s.distance - maxDistance - 1 - s.cdTotalSize;
   if (address < 0) {
-    const result: number = initializeCompoundDictionaryCopy(s, -address - 1, s.copyLength);
-    if (result < 0) {
-      return result;
-    }
-    s.runningState = 14;
-  } else {
-    ensureDictionary();
-    const dictionaryData: ByteBuffer = data;
-    const wordLength: number = s.copyLength;
-    if (wordLength > 31) {
-      return makeError(s, -9);
-    }
-    const shift: number = sizeBits[wordLength];
-    if (shift === 0) {
-      return makeError(s, -9);
-    }
-    let offset: number = offsets[wordLength];
-    const mask: number = (1 << shift) - 1;
-    const wordIdx: number = address & mask;
-    const transformIdx: number = address >> shift;
-    offset += wordIdx * wordLength;
-    const transforms: Transforms = RFC_TRANSFORMS;
-    if (transformIdx >= transforms.numTransforms) {
-      return makeError(s, -9);
-    }
-    const len: number = transformDictionaryWord(s.ringBuffer, s.pos, dictionaryData, offset, wordLength, transforms, transformIdx);
-    s.pos += len;
-    s.metaBlockLength -= len;
-    if (s.pos >= fence) {
-      s.nextRunningState = 4;
-      s.runningState = 12;
-      return 0;
-    }
-    s.runningState = 4;
+    copyFromCompoundDictionary(s, -address - 1, s.copyLength);
+    return;
   }
-  return 0;
+  ensureDictionary();
+  const wordLength: number = s.copyLength;
+  if (wordLength > 31) {
+    makeError(s, -9);
+  }
+  const shift: number = sizeBits[wordLength];
+  if (shift === 0) {
+    makeError(s, -9);
+  }
+  let offset: number = offsets[wordLength];
+  const mask: number = (1 << shift) - 1;
+  const wordIdx: number = address & mask;
+  const transformIdx: number = address >> shift;
+  offset += wordIdx * wordLength;
+  const transforms: Transforms = RFC_TRANSFORMS;
+  if (transformIdx >= transforms.numTransforms) {
+    makeError(s, -9);
+  }
+  const out: Uint8Array = s.out;
+  let len: number;
+  if (s.pos + _scratchWord.length <= out.length) {
+    len = transformDictionaryWord(out, s.pos, data, offset, wordLength, transforms, transformIdx);
+    if (len > s.metaBlockLength) {
+      makeError(s, -10);
+    }
+  } else {
+    // Too close to the end of the output to transform in place
+    len = transformDictionaryWord(_scratchWord, 0, data, offset, wordLength, transforms, transformIdx);
+    if (len > s.metaBlockLength) {
+      makeError(s, -10);
+    }
+    out.set(_scratchWord.subarray(0, len), s.pos);
+  }
+  s.pos += len;
+  s.metaBlockLength -= len;
 }
 function initializeCompoundDictionary(s: State): void {
   s.cdBlockMap = new Int8Array(256);
@@ -983,7 +922,7 @@ function initializeCompoundDictionary(s: State): void {
     cursor += 1 << blockBits;
   }
 }
-function initializeCompoundDictionaryCopy(s: State, address: number, length: number): number {
+function copyFromCompoundDictionary(s: State, address: number, length: number): void {
   if (s.cdBlockBits === -1) {
     initializeCompoundDictionary(s);
   }
@@ -991,604 +930,419 @@ function initializeCompoundDictionaryCopy(s: State, address: number, length: num
   while (address >= s.cdChunkOffsets[index + 1]) {
     index++;
   }
-  if (s.cdTotalSize > address + length) {
-    return makeError(s, -9);
+  // The copy must end inside the dictionary. Upstream Java/JS have this
+  // comparison reversed; this matches the C decoder
+  if (address + length > s.cdTotalSize) {
+    makeError(s, -9);
   }
-  s.distRbIdx = (s.distRbIdx + 1) & 0x3;
-  s.rings[s.distRbIdx] = s.distance;
+  if (length > s.metaBlockLength) {
+    makeError(s, -10);
+  }
+  // Not when the last distance was reused. Upstream Java/JS always update
+  if (s.distanceSymbol > 0) {
+    s.distRbIdx = (s.distRbIdx + 1) & 0x3;
+    s.rings[s.distRbIdx] = s.distance;
+  }
   s.metaBlockLength -= length;
-  s.cdBrIndex = index;
-  s.cdBrOffset = address - s.cdChunkOffsets[index];
-  s.cdBrLength = length;
-  s.cdBrCopied = 0;
-  return 0;
-}
-function copyFromCompoundDictionary(s: State, fence: number): number {
+  let offset: number = address - s.cdChunkOffsets[index];
   let pos: number = s.pos;
-  const origPos: number = pos;
-  while (s.cdBrLength !== s.cdBrCopied) {
-    const space: number = fence - pos;
-    const chunkLength: number = s.cdChunkOffsets[s.cdBrIndex + 1] - s.cdChunkOffsets[s.cdBrIndex];
-    const remChunkLength: number = chunkLength - s.cdBrOffset;
-    let length: number = s.cdBrLength - s.cdBrCopied;
-    if (length > remChunkLength) {
-      length = remChunkLength;
+  let left: number = length;
+  while (left > 0) {
+    const chunk: Uint8Array | Int8Array = s.cdChunks[index];
+    let n: number = chunk.length - offset;
+    if (n > left) {
+      n = left;
     }
-    if (length > space) {
-      length = space;
-    }
-    s.ringBuffer.set(s.cdChunks[s.cdBrIndex].subarray(s.cdBrOffset, s.cdBrOffset + length), pos);
-    pos += length;
-    s.cdBrOffset += length;
-    s.cdBrCopied += length;
-    if (length === remChunkLength) {
-      s.cdBrIndex++;
-      s.cdBrOffset = 0;
-    }
-    if (pos >= fence) {
-      break;
+    s.out.set(chunk.subarray(offset, offset + n), pos);
+    pos += n;
+    left -= n;
+    index++;
+    offset = 0;
+  }
+  s.pos = pos;
+}
+// Copies decodeCommands hands back: long, tightly overlapping, or too near
+// the end of the output for wide writes
+function copySlow(s: State): void {
+  const out: Uint8Array = s.out;
+  const distance: number = s.distance;
+  const length: number = s.copyLength;
+  const dst: number = s.pos;
+  const src: number = dst - distance;
+  if (distance >= length) {
+    out.copyWithin(dst, src, src + length);
+  } else if (distance === 1) {
+    out.fill(out[src], dst, dst + length);
+  } else {
+    // Period `distance`: lay it down once, then double
+    out.copyWithin(dst, src, dst);
+    let written: number = distance;
+    while (written < length) {
+      const chunk: number = Math.min(written, length - written);
+      out.copyWithin(dst + written, dst, dst + chunk);
+      written += chunk;
     }
   }
-  return pos - origPos;
+  s.pos = dst + length;
+  s.metaBlockLength -= length;
 }
-// Returning to the caller this often lets the engine swap in optimized code
-// partway through a first decode, instead of only after it has finished
+// Insert and copy extra bits that do not fit one 16-bit window
+function readLongExtras(s: State): void {
+  const cmdCode: number = s.copyLength;
+  const a: number = CMD_A[cmdCode];
+  const b: number = CMD_B[cmdCode];
+  const insertBits: number = a & 0xFF;
+  const copyBits: number = (a >> 8) & 0xFF;
+  if (s.bitOffset >= 16) {
+    s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
+    s.bitOffset -= 16;
+  }
+  s.insertLength = (b & 0xFFFF) + ((insertBits <= 16) ? readFewBits(s, insertBits) : readManyBits(s, insertBits));
+  if (s.bitOffset >= 16) {
+    s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
+    s.bitOffset -= 16;
+  }
+  s.copyLength = (b >>> 16) + ((copyBits <= 16) ? readFewBits(s, copyBits) : readManyBits(s, copyBits));
+  s.distanceCode = a >> 16;
+  s.j = 0;
+  if (s.insertLength > s.metaBlockLength) {
+    makeError(s, -10);
+  }
+  s.phase = 1;
+}
+// Returning this often lets optimized code take over mid-decode
 const COMMANDS_PER_CALL = 256;
 
-// The command loop lives apart from decompress so the optimizer has a small
-// function to compile; inside the full state machine it took longer to
-// optimize than a typical first decode lasts
-function decodeCommands(s: State, fence: number, ringBuffer: Uint8Array, ringBufferMask: number): number {
-    // Fused command pipeline: command decode → literal loop → distance
-    // decode → copy loop. Tight inner commandLoop eliminates switch
-    // dispatch between phases. Hoisted locals shared across all phases
-    let _bo: number = s.bitOffset;
-    let _ac: number = s.accumulator32;
-    let _ho: number = s.halfOffset;
-    const _sb: Int16Array = s.shortBuffer;
-    let _pos: number = s.pos;
-    let _mbl: number = s.metaBlockLength;
-    let _phase: number = s.runningState;
-    const _ctg: Int32Array = s.commandTreeGroup;
-    const _dtg: Int32Array = s.distanceTreeGroup;
-    const _dcm: Int8Array = s.distContextMap;
-    const _dExtra: Int8Array = s.distExtraBits;
-    const _dOffset: Int32Array = s.distOffset;
-    // Fixed for the whole metablock; re-read on re-entry
-    const _ltg: Int32Array = s.literalTreeGroup;
-    const _ctb: Int32Array = s.contextTreeBase;
-    const _rings: Int32Array = s.rings;
-    const _lut: Int32Array = LOOKUP;
-    const _trivial: number = s.trivialLiteralContext;
-    const _dpb: number = s.distancePostfixBits;
-    const _maxBack: number = s.maxBackwardDistance;
-    // Mirrored back to `s` at the single loop exit below so a fence break
-    // can resume mid-command
-    let _dcms: number = s.distContextMapSlice;
-    let _clo1: number = s.contextLookupOffset1;
-    let _clo2: number = s.contextLookupOffset2;
-    let _cbl: number = s.commandBlockLength;
-    let _lbl: number = s.literalBlockLength;
-    let _dbl: number = s.distanceBlockLength;
-    let _cti: number = s.commandTreeIdx;
-    let _lti: number = s.literalTreeIdx;
-    let _drbi: number = s.distRbIdx;
-    let _maxDist: number = s.maxDistance;
-    let _il: number = s.insertLength;
-    let _cpl: number = s.copyLength;
-    let _dcode: number = s.distanceCode;
-    let _dist: number = s.distance;
-    let _j: number = s.j;
-    let _err = 0;
-    let _budget = COMMANDS_PER_CALL;
-    const _dv = new DataView(ringBuffer.buffer, ringBuffer.byteOffset, ringBuffer.byteLength);
-    let result = 0;
-    commandLoop: while (true) {
-    // === Phase 4: Command decode ===
-    if (_phase === 4) {
+// The command loop: command, literals, distance, copy.
+//
+// Rare cases leave through an exit code and are handled by the caller. That
+// keeps this function small, and a branch first taken after optimization
+// deopts it unless the branch only sets locals and breaks
+function decodeCommands(s: State): number {
+  let _bo: number = s.bitOffset;
+  let _ac: number = s.accumulator32;
+  let _ho: number = s.halfOffset;
+  const _sb: Int16Array = s.shortBuffer;
+  const _hoMax: number = s.halfLimit;
+  const out: Uint8Array = s.out;
+  const _dv: DataView = s.outView;
+  // Wide copies write up to 68 bytes from their start
+  const _wideEnd: number = out.length - 68;
+  let _pos: number = s.pos;
+  let _mbl: number = s.metaBlockLength;
+  let _phase: number = s.phase;
+  const _ctg: Int32Array = s.commandTreeGroup;
+  const _dtg: Int32Array = s.distanceTreeGroup;
+  const _ltg: Int32Array = s.literalTreeGroup;
+  const _ctb: Int32Array = s.ctb;
+  const _dctb: Int32Array = s.dctb;
+  const _dExtra: Int8Array = s.distExtraBits;
+  const _dOffset: Int32Array = s.distOffset;
+  const _rings: Int32Array = s.rings;
+  const _pk: Int32Array = PK;
+  const _dpb: number = s.distancePostfixBits;
+  const _maxBack: number = s.maxBackwardDistance;
+  // These change only at a block switch, which happens outside
+  const _cti: number = s.commandTreeIdx;
+  const _dcms: number = s.distContextMapSlice;
+  const _ctbOff: number = s.ctbOff;
+  const _pkOff: number = s.pkOff;
+  const _plain: number = s.literalPlain;
+  let _cbl: number = s.commandBlockLength;
+  let _lbl: number = s.literalBlockLength;
+  let _dbl: number = s.distanceBlockLength;
+  let _drbi: number = s.distRbIdx;
+  let _il: number = s.insertLength;
+  let _cpl: number = s.copyLength;
+  let _dcode: number = s.distanceCode;
+  let _dist: number = s.distance;
+  let _j: number = s.j;
+  // Set only on the way out to a dictionary reference
+  let _dsym = 0;
+  let _exit: number = X_BUDGET;
+  let _budget = COMMANDS_PER_CALL;
+  while (true) {
+    // === Phase 0: command ===
+    if (_phase === 0) {
       if (_mbl <= 0) {
-        s.runningState = 2;
-        break commandLoop;
+        _exit = X_DONE;
+        break;
       }
       if (--_budget < 0) {
-        s.runningState = 4;
-        break commandLoop;
+        break;
       }
-      if (_ho > 2030) {
-        s.halfOffset = _ho;
-        result = readMoreInput(s);
-        if (result < 0) { _err = result; break commandLoop; }
-        _ho = s.halfOffset;
+      if (_ho > _hoMax) {
+        _exit = -16;
+        break;
       }
       if (_cbl === 0) {
-        s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-        decodeCommandBlockSwitch(s);
-        _bo = s.bitOffset; _ac = s.accumulator32; _ho = s.halfOffset;
-        _cbl = s.commandBlockLength;
-        _cti = s.commandTreeIdx;
+        _exit = X_CMD_SWITCH;
+        break;
       }
       _cbl--;
       if (_bo >= 16) { _ac = (_sb[_ho++] << 16) | (_ac >>> 16); _bo -= 16; }
-      // Inline readSymbol for command code
-      let cmdSym: number;
+      let cmdCode: number;
       {
-        let _off: number = _ctg[_cti];
         const _v: number = _ac >>> _bo;
-        _off += _v & 0xFF;
+        const _off: number = _ctg[_cti] + (_v & 0xFF);
         const _e0: number = _ctg[_off];
-        const _bits: number = _e0 >> 16;
+        const _bits: number = _e0 >>> 24;
         if (_bits <= 8) {
           _bo += _bits;
-          cmdSym = _e0 & 0xFFFF;
+          cmdCode = _e0 & 0xFFFF;
         } else {
-          _off += _e0 & 0xFFFF;
-            _off += (_v & ((1 << _bits) - 1)) >>> 8;
-          const _e1: number = _ctg[_off];
-          _bo += (_e1 >> 16) + 8;
-          cmdSym = _e1 & 0xFFFF;
+          const _e1: number = _ctg[_off + (_e0 & 0xFFFF) + ((_v & ((1 << _bits) - 1)) >>> 8)];
+          _bo += (_e1 >>> 24) + 8;
+          cmdCode = _e1 & 0xFFFF;
         }
       }
-      const cmdCode: number = cmdSym << 2;
-      const insertAndCopyExtraBits: number = CMD_LOOKUP[cmdCode];
-      const insertLengthOffset: number = CMD_LOOKUP[cmdCode + 1];
-      const copyLengthOffset: number = CMD_LOOKUP[cmdCode + 2];
-      _dcode = CMD_LOOKUP[cmdCode + 3];
-      if (_bo >= 16) { _ac = (_sb[_ho++] << 16) | (_ac >>> 16); _bo -= 16; }
-      // Inline readFewBits/readManyBits for insert length
-      const insertLengthExtraBits: number = insertAndCopyExtraBits & 0xFF;
-      if (insertLengthExtraBits <= 16) {
-        _il = insertLengthOffset + ((_ac >>> _bo) & ((1 << insertLengthExtraBits) - 1));
-        _bo += insertLengthExtraBits;
-      } else {
-        const iLow: number = (_ac >>> _bo) & 0xFFFF;
-        _bo += 16;
-        _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
-        _bo -= 16;
-        _il = insertLengthOffset + (iLow | (((_ac >>> _bo) & ((1 << (insertLengthExtraBits - 16)) - 1)) << 16));
-        _bo += insertLengthExtraBits - 16;
+      const a: number = CMD_A[cmdCode];
+      const b: number = CMD_B[cmdCode];
+      const insertBits: number = a & 0xFF;
+      const copyBits: number = (a >> 8) & 0xFF;
+      if (insertBits + copyBits > 16) {
+        _cpl = cmdCode;
+        _exit = X_LONG_EXTRA;
+        break;
       }
+      // Both extras come out of one 16-bit window
       if (_bo >= 16) { _ac = (_sb[_ho++] << 16) | (_ac >>> 16); _bo -= 16; }
-      // Inline readFewBits/readManyBits for copy length
-      const copyLengthExtraBits: number = insertAndCopyExtraBits >> 8;
-      if (copyLengthExtraBits <= 16) {
-        _cpl = copyLengthOffset + ((_ac >>> _bo) & ((1 << copyLengthExtraBits) - 1));
-        _bo += copyLengthExtraBits;
-      } else {
-        const cLow: number = (_ac >>> _bo) & 0xFFFF;
-        _bo += 16;
-        _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
-        _bo -= 16;
-        _cpl = copyLengthOffset + (cLow | (((_ac >>> _bo) & ((1 << (copyLengthExtraBits - 16)) - 1)) << 16));
-        _bo += copyLengthExtraBits - 16;
-      }
+      const extra: number = _ac >>> _bo;
+      _il = (b & 0xFFFF) + (extra & ((1 << insertBits) - 1));
+      _cpl = (b >>> 16) + ((extra >>> insertBits) & ((1 << copyBits) - 1));
+      _bo += insertBits + copyBits;
+      _dcode = a >> 16;
       _j = 0;
-      _phase = 7;
+      if (_il > _mbl) {
+        _exit = -10;
+        break;
+      }
+      _phase = 1;
     }
-    // === Phase 7: Literal decode loop + distance decode ===
-    if (_phase <= 7) {
-      if (_trivial !== 0) {
-        while (_j < _il) {
-          if (_ho > 2030) {
-            s.halfOffset = _ho;
-            result = readMoreInput(s);
-            if (result < 0) { _err = result; break commandLoop; }
-            _ho = s.halfOffset;
-          }
-          if (_lbl === 0) {
-            s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-            decodeLiteralBlockSwitch(s);
-            _bo = s.bitOffset; _ac = s.accumulator32; _ho = s.halfOffset;
-            _lbl = s.literalBlockLength;
-            _lti = s.literalTreeIdx;
-          }
-          // At end of stream the buffer cannot be refilled, so _ho may sit
-          // past 2030; go one literal at a time there instead of batching
-          const batchLen: number = Math.min(_il - _j, _lbl, fence - _pos, _ho > 2030 ? 1 : 2031 - _ho);
-          const batchEnd: number = _j + batchLen;
-          _lbl -= batchLen;
-          while (_j < batchEnd) {
+    // === Phase 1: literals ===
+    if (_phase === 1) {
+      if (_j < _il) {
+        if (_lbl === 0) {
+          _exit = X_LIT_SWITCH;
+          break;
+        }
+        // At most one halfword per literal, so capping the run by the input
+        // left needs no bounds check inside
+        let n: number = _il - _j;
+        if (_lbl < n) n = _lbl;
+        const inputLeft: number = _hoMax + 1 - _ho;
+        if (inputLeft < n) n = inputLeft;
+        if (n <= 0) {
+          _exit = -16;
+          break;
+        }
+        // Context from the two previous bytes, zero before the start of the
+        // output. Masks, not a branch: one taken once per stream would deopt
+        const m1: number = ~((_pos - 1) >> 31);
+        const m2: number = ~((_pos - 2) >> 31);
+        const x1: number = _pk[_pkOff + (out[(_pos - 1) & m1] & m1)];
+        const x2: number = _pk[_pkOff + (out[(_pos - 2) & m2] & m2)];
+        // Outer loop picks the tree from the context, inner loop decodes.
+        // With context modelling the inner loop runs once per turn; without
+        // it the inner loop takes the whole run and skips the lookup. One
+        // body for both, so neither kind of stream finds unvisited code
+        let e: number = x1;
+        let c2: number = x2 >>> 16;
+        const end: number = _pos + n;
+        do {
+          const base: number = _ctb[_ctbOff + (((e >>> 8) & 0xFF) | c2)];
+          c2 = (e >>> 16) & 0xFF;
+          do {
             if (_bo >= 16) {
               _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
               _bo -= 16;
             }
-            let _rsOff: number = _ltg[_lti];
-            const _rsV: number = _ac >>> _bo;
-            _rsOff += _rsV & 0xFF;
-            const _rsE0: number = _ltg[_rsOff];
-            const _rsBits: number = _rsE0 >> 16;
-            if (_rsBits <= 8) {
-              _bo += _rsBits;
-              ringBuffer[_pos] = _rsE0 & 0xFFFF;
+            const v: number = _ac >>> _bo;
+            const idx: number = base + (v & 0xFF);
+            e = _ltg[idx];
+            const len: number = e >>> 24;
+            if (len <= 8) {
+              _bo += len;
             } else {
-              _rsOff += _rsE0 & 0xFFFF;
-              _rsOff += (_rsV & ((1 << _rsBits) - 1)) >>> 8;
-              const _rsE1: number = _ltg[_rsOff];
-              _bo += (_rsE1 >> 16) + 8;
-              ringBuffer[_pos] = _rsE1 & 0xFFFF;
+              e = _ltg[idx + (e & 0xFFFF) + ((v & ((1 << len) - 1)) >>> 8)];
+              _bo += (e >>> 24) + 8;
             }
-            _pos++;
-            _j++;
-          }
-          if (_pos >= fence) {
-            s.nextRunningState = 7;
-            s.runningState = 12;
-            break;
-          }
-        }
-      } else if (_j < _il) {
-        let prevByte1: number = ringBuffer[(_pos - 1) & ringBufferMask];
-        let prevByte2: number = ringBuffer[(_pos - 2) & ringBufferMask];
-        while (_j < _il) {
-          if (_ho > 2030) {
-            s.halfOffset = _ho;
-            result = readMoreInput(s);
-            if (result < 0) { _err = result; break commandLoop; }
-            _ho = s.halfOffset;
-          }
-          if (_lbl === 0) {
-            s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-            decodeLiteralBlockSwitch(s);
-            _bo = s.bitOffset; _ac = s.accumulator32; _ho = s.halfOffset;
-            _lbl = s.literalBlockLength;
-            _clo1 = s.contextLookupOffset1;
-            _clo2 = s.contextLookupOffset2;
-            buildContextTreeBase(s);
-          }
-          // At end of stream the buffer cannot be refilled, so _ho may sit
-          // past 2030; go one literal at a time there instead of batching
-          const batchLen: number = Math.min(_il - _j, _lbl, fence - _pos, _ho > 2030 ? 1 : 2031 - _ho);
-          const batchEnd: number = _j + batchLen;
-          _lbl -= batchLen;
-          while (_j < batchEnd) {
-            const literalContext: number = _lut[_clo1 + prevByte1] | _lut[_clo2 + prevByte2];
-            prevByte2 = prevByte1;
-            if (_bo >= 16) {
-              _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
-              _bo -= 16;
-            }
-            {
-              let _rsOff: number = _ctb[literalContext];
-              const _rsV: number = _ac >>> _bo;
-              _rsOff += _rsV & 0xFF;
-              const _rsE0: number = _ltg[_rsOff];
-              const _rsBits: number = _rsE0 >> 16;
-              if (_rsBits <= 8) {
-                _bo += _rsBits;
-                prevByte1 = _rsE0 & 0xFFFF;
-              } else {
-                _rsOff += _rsE0 & 0xFFFF;
-                _rsOff += (_rsV & ((1 << _rsBits) - 1)) >>> 8;
-                const _rsE1: number = _ltg[_rsOff];
-                _bo += (_rsE1 >> 16) + 8;
-                prevByte1 = _rsE1 & 0xFFFF;
-              }
-            }
-            ringBuffer[_pos] = prevByte1;
-            _pos++;
-            _j++;
-          }
-          if (_pos >= fence) {
-            s.nextRunningState = 7;
-            s.runningState = 12;
-            break;
-          }
+            out[_pos++] = e;
+          } while (_pos < end && _plain !== 0);
+        } while (_pos < end);
+        _j += n;
+        _lbl -= n;
+        if (_j < _il) {
+          continue;
         }
       }
-      if (s.runningState === 12) {
-        break commandLoop;
-      }
-      // === Distance decode ===
       _mbl -= _il;
       if (_mbl <= 0) {
-        s.runningState = 2;
-        break commandLoop;
+        _phase = 0;
+        _exit = X_DONE;
+        break;
       }
-      let _dsym: number = _dcode;
-      if (_dsym < 0) {
-        _dist = _rings[_drbi];
-      } else {
-        if (_ho > 2030) {
-          s.halfOffset = _ho;
-          result = readMoreInput(s);
-          if (result < 0) { _err = result; break commandLoop; }
-          _ho = s.halfOffset;
-        }
-        if (_dbl === 0) {
-          s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-          decodeDistanceBlockSwitch(s);
-          _bo = s.bitOffset; _ac = s.accumulator32; _ho = s.halfOffset;
-          _dbl = s.distanceBlockLength;
-          _dcms = s.distContextMapSlice;
-        }
-        _dbl--;
-        if (_bo >= 16) {
-          _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
-          _bo -= 16;
-        }
-        const distTreeIdx: number = _dcm[_dcms + _dsym] & 0xFF;
-        // Inline readSymbol for distance code
-        {
-          let _dOff: number = _dtg[distTreeIdx];
-          const _dV: number = _ac >>> _bo;
-          _dOff += _dV & 0xFF;
-          const _dE0: number = _dtg[_dOff];
-          const _dBits: number = _dE0 >> 16;
-          if (_dBits <= 8) {
-            _bo += _dBits;
-            _dsym = _dE0 & 0xFFFF;
-          } else {
-            _dOff += _dE0 & 0xFFFF;
-            _dOff += (_dV & ((1 << _dBits) - 1)) >>> 8;
-            const _dE1: number = _dtg[_dOff];
-            _bo += (_dE1 >> 16) + 8;
-            _dsym = _dE1 & 0xFFFF;
-          }
-        }
-        if (_dsym < 16) {
-          const index: number = (_drbi + DISTANCE_SHORT_CODE_INDEX_OFFSET[_dsym]) & 0x3;
-          _dist = _rings[index] + DISTANCE_SHORT_CODE_VALUE_OFFSET[_dsym];
-          if (_dist < 0) {
-            s.pos = _pos; s.metaBlockLength = _mbl;
-            s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-            s.distRbIdx = _drbi; s.maxDistance = _maxDist; s.distance = _dist;
-            return makeError(s, -12);
-          }
-        } else {
-          const extraBits: number = _dExtra[_dsym];
-          let bits: number;
-          if (_bo + extraBits <= 32) {
-            bits = (_ac >>> _bo) & ((1 << extraBits) - 1);
-            _bo += extraBits;
-          } else {
-            if (_bo >= 16) {
-              _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
-              _bo -= 16;
-            }
-            if (extraBits <= 16) {
-              bits = (_ac >>> _bo) & ((1 << extraBits) - 1);
-              _bo += extraBits;
-            } else {
-              const dLow: number = (_ac >>> _bo) & 0xFFFF;
-              _bo += 16;
-              _ac = (_sb[_ho++] << 16) | (_ac >>> 16);
-              _bo -= 16;
-              bits = dLow | (((_ac >>> _bo) & ((1 << (extraBits - 16)) - 1)) << 16);
-              _bo += extraBits - 16;
-            }
-          }
-          _dist = _dOffset[_dsym] + (bits << _dpb);
-        }
-      }
-      if (_maxDist !== _maxBack && _pos < _maxBack) {
-        _maxDist = _pos;
-      } else {
-        _maxDist = _maxBack;
-      }
-      if (_dist > _maxDist) {
-        s.runningState = 9;
-        break commandLoop;
-      }
-      if (_dsym > 0) {
-        _drbi = (_drbi + 1) & 0x3;
-        _rings[_drbi] = _dist;
-      }
-      if (_cpl > _mbl) {
-        s.pos = _pos; s.metaBlockLength = _mbl;
-        s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-        s.distRbIdx = _drbi; s.maxDistance = _maxDist; s.distance = _dist;
-        s.copyLength = _cpl;
-        return makeError(s, -9);
-      }
-      _j = 0;
-      _phase = 8;
+      _phase = 2;
     }
-    // === Phase 8: Copy loop ===
-    {
-      const _d: number = _dist;
-      let src: number = (_pos - _d) & ringBufferMask;
-      let dst: number = _pos;
-      const _cl: number = _cpl - _j;
-      const srcEnd: number = src + _cl;
-      const dstEnd: number = dst + _cl;
-      if ((srcEnd < ringBufferMask) && (dstEnd < ringBufferMask)) {
-        if (_d === 1) {
-          ringBuffer.fill(ringBuffer[src], dst, dstEnd);
-        } else if (_d <= 8 && _cl >= 2 * _d) {
-          for (let k = 0; k < _d; k++) ringBuffer[dst + k] = ringBuffer[src + k];
-          let written: number = _d;
-          let chunk: number = written;
-          while (written + chunk <= _cl) {
-            ringBuffer.copyWithin(dst + written, dst, dst + chunk);
-            written += chunk;
-            chunk <<= 1;
-          }
-          if (written < _cl) {
-            ringBuffer.copyWithin(dst + written, dst, dst + (_cl - written));
-          }
-        } else if (_d >= 4 && (_cl < 12 || (srcEnd > dst && dstEnd > src))) {
-          for (let k = 0; k < _cl; k += 4) {
-            _dv.setUint32(dst + k, _dv.getUint32(src + k, true), true);
-          }
-        } else if (_cl < 12 || (srcEnd > dst && dstEnd > src)) {
-          const numQuads: number = (_cl + 3) >> 2;
-          for (let k = 0; k < numQuads; ++k) {
-            ringBuffer[dst++] = ringBuffer[src++];
-            ringBuffer[dst++] = ringBuffer[src++];
-            ringBuffer[dst++] = ringBuffer[src++];
-            ringBuffer[dst++] = ringBuffer[src++];
-          }
+    // === Phase 2: distance, then copy ===
+    let dsym: number = _dcode;
+    if (dsym < 0) {
+      _dist = _rings[_drbi];
+    } else {
+      if (_dbl === 0) {
+        _exit = X_DIST_SWITCH;
+        break;
+      }
+      _dbl--;
+      if (_bo >= 16) { _ac = (_sb[_ho++] << 16) | (_ac >>> 16); _bo -= 16; }
+      {
+        const _v: number = _ac >>> _bo;
+        const _off: number = _dctb[_dcms + dsym] + (_v & 0xFF);
+        const _e0: number = _dtg[_off];
+        const _bits: number = _e0 >>> 24;
+        if (_bits <= 8) {
+          _bo += _bits;
+          dsym = _e0 & 0xFFFF;
         } else {
-          ringBuffer.copyWithin(dst, src, srcEnd);
-        }
-        _j = _cpl;
-        _mbl -= _cl;
-        _pos += _cl;
-      } else {
-        while (_j < _cpl) {
-          ringBuffer[_pos] = ringBuffer[(_pos - _d) & ringBufferMask];
-          _mbl--;
-          _pos++;
-          _j++;
-          if (_pos >= fence) {
-            s.nextRunningState = 8;
-            s.runningState = 12;
-            break;
-          }
-        }
-        // A copy ending exactly on the fence still needs the wrap, so key
-        // this off the fence rather than off remaining copy length
-        if (s.runningState === 12) {
-          break commandLoop;
+          const _e1: number = _dtg[_off + (_e0 & 0xFFFF) + ((_v & ((1 << _bits) - 1)) >>> 8)];
+          _bo += (_e1 >>> 24) + 8;
+          dsym = _e1 & 0xFFFF;
         }
       }
-      _phase = 4;
-      continue commandLoop;
+      if (dsym < 16) {
+        _dist = _rings[(_drbi + DISTANCE_SHORT_CODE_INDEX_OFFSET[dsym]) & 0x3] + DISTANCE_SHORT_CODE_VALUE_OFFSET[dsym];
+        if (_dist <= 0) {
+          _exit = -12;
+          break;
+        }
+      } else {
+        // Up to 24 extra bits, always as two parts of at most 16, so far
+        // distances do not hit unvisited code
+        const n: number = _dExtra[dsym];
+        const n1: number = n < 16 ? n : 16;
+        const n2: number = n - n1;
+        if (_bo >= 16) { _ac = (_sb[_ho++] << 16) | (_ac >>> 16); _bo -= 16; }
+        let bits: number = (_ac >>> _bo) & ((1 << n1) - 1);
+        _bo += n1;
+        if (_bo >= 16) { _ac = (_sb[_ho++] << 16) | (_ac >>> 16); _bo -= 16; }
+        bits |= ((_ac >>> _bo) & ((1 << n2) - 1)) << n1;
+        _bo += n2;
+        _dist = _dOffset[dsym] + (bits << _dpb);
+      }
     }
-    } // end commandLoop
-    s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
-    s.pos = _pos; s.metaBlockLength = _mbl;
-    s.commandBlockLength = _cbl; s.literalBlockLength = _lbl; s.distanceBlockLength = _dbl;
-    s.commandTreeIdx = _cti; s.literalTreeIdx = _lti;
-    s.distContextMapSlice = _dcms;
-    s.contextLookupOffset1 = _clo1; s.contextLookupOffset2 = _clo2;
-    s.distRbIdx = _drbi; s.maxDistance = _maxDist;
-    s.insertLength = _il; s.copyLength = _cpl;
-    s.distanceCode = _dcode; s.distance = _dist; s.j = _j;
-    return _err;
+    _phase = 0;
+    if (_dist > (_pos < _maxBack ? _pos : _maxBack)) {
+      _dsym = dsym;
+      _exit = X_DICT;
+      break;
+    }
+    if (dsym > 0) {
+      _drbi = (_drbi + 1) & 0x3;
+      _rings[_drbi] = _dist;
+    }
+    if (_cpl > _mbl) {
+      _exit = -9;
+      break;
+    }
+    if (_dist >= 4) {
+      if (_cpl > 64 || _pos > _wideEnd) {
+        _exit = X_COPY;
+        break;
+      }
+      // Four bytes at a time: the source is at least four back
+      const src: number = _pos - _dist;
+      _dv.setUint32(_pos, _dv.getUint32(src, true), true);
+      _dv.setUint32(_pos + 4, _dv.getUint32(src + 4, true), true);
+      for (let k = 8; k < _cpl; k += 4) {
+        _dv.setUint32(_pos + k, _dv.getUint32(src + k, true), true);
+      }
+    } else {
+      if (_cpl > 16) {
+        _exit = X_COPY;
+        break;
+      }
+      const src: number = _pos - _dist;
+      for (let k = 0; k < _cpl; ++k) {
+        out[_pos + k] = out[src + k];
+      }
+    }
+    _pos += _cpl;
+    _mbl -= _cpl;
+  }
+  s.bitOffset = _bo; s.accumulator32 = _ac; s.halfOffset = _ho;
+  s.pos = _pos; s.metaBlockLength = _mbl; s.phase = _phase;
+  s.commandBlockLength = _cbl; s.literalBlockLength = _lbl; s.distanceBlockLength = _dbl;
+  s.distRbIdx = _drbi;
+  s.insertLength = _il; s.copyLength = _cpl;
+  s.distanceCode = _dcode; s.distance = _dist; s.j = _j;
+  s.distanceSymbol = _dsym;
+  return _exit;
 }
-function decompress(s: State): number {
-  let result: number;
-  if (s.runningState === 0) {
-    return makeError(s, -25);
+function decompress(s: State): void {
+  const windowBits: number = decodeWindowBits(s);
+  if (windowBits === -1) {
+    makeError(s, -11);
   }
-  if (s.runningState < 0) {
-    return makeError(s, -28);
-  }
-  if (s.runningState === 11) {
-    return makeError(s, -22);
-  }
-  if (s.runningState === 1) {
-    const windowBits: number = decodeWindowBits(s);
-    if (windowBits === -1) {
-      return makeError(s, -11);
-    }
-    s.maxRingBufferSize = 1 << windowBits;
-    s.maxBackwardDistance = s.maxRingBufferSize - 16;
-    s.runningState = 2;
-  }
-  let fence: number = calculateFence(s);
-  let ringBufferMask: number = s.ringBufferSize - 1;
-  let ringBuffer = s.ringBuffer;
+  s.maxBackwardDistance = (1 << windowBits) - 16;
+  s.runningState = 2;
   while (s.runningState !== 10) {
     switch(s.runningState) {
       case 2:
         if (s.metaBlockLength < 0) {
-          return makeError(s, -10);
+          makeError(s, -10);
         }
-        result = readNextMetablockHeader(s);
-        if (result < 0) {
-          return result;
-        }
-        fence = calculateFence(s);
-        if (s.isEager === 0 && s.pos + s.metaBlockLength <= s.ringBufferSize) {
-          fence = 0x7FFFFFFF;
-        }
-        ringBufferMask = s.ringBufferSize - 1;
-        ringBuffer = s.ringBuffer;
+        readNextMetablockHeader(s);
         continue;
       case 3:
-        result = readMetablockHuffmanCodesAndContextMaps(s);
-        if (result < 0) {
-          return result;
-        }
+        readMetablockHuffmanCodesAndContextMaps(s);
+        s.phase = 0;
         s.runningState = 4;
         continue;
-      case 4:
-      case 7:
-      case 8:
-        result = decodeCommands(s, fence, ringBuffer, ringBufferMask);
-        if (result < 0) {
-          return result;
+      case 4: {
+        const code: number = decodeCommands(s);
+        if (code < 0) {
+          makeError(s, code);
+        }
+        switch (code) {
+          case X_DONE:
+            s.runningState = 2;
+            break;
+          case X_CMD_SWITCH:
+            decodeCommandBlockSwitch(s);
+            break;
+          case X_LIT_SWITCH:
+            decodeLiteralBlockSwitch(s);
+            break;
+          case X_DIST_SWITCH:
+            decodeDistanceBlockSwitch(s);
+            break;
+          case X_LONG_EXTRA:
+            readLongExtras(s);
+            break;
+          case X_DICT:
+            doUseDictionary(s);
+            break;
+          case X_COPY:
+            copySlow(s);
+            break;
+          default:
+            break;
         }
         continue;
-      case 9:
-        result = doUseDictionary(s, fence);
-        if (result < 0) {
-          return result;
-        }
-        continue;
-      case 14:
-        s.pos += copyFromCompoundDictionary(s, fence);
-        if (s.pos >= fence) {
-          s.nextRunningState = 14;
-          s.runningState = 12;
-          return 2;
-        }
-        s.runningState = 4;
-        continue;
+      }
       case 5:
-        while (s.metaBlockLength > 0) {
-          if (s.halfOffset > 2030) {
-            result = readMoreInput(s);
-            if (result < 0) {
-              return result;
-            }
-          }
-          if (s.bitOffset >= 16) {
-            s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
-            s.bitOffset -= 16;
-          }
-          readFewBits(s, 8);
-          s.metaBlockLength--;
-        }
-        s.runningState = 2;
+        skipMetadata(s);
         continue;
       case 6:
-        result = copyUncompressedData(s);
-        if (result < 0) {
-          return result;
-        }
-        continue;
-      case 12:
-        s.ringBufferBytesReady = Math.min(s.pos, s.ringBufferSize);
-        s.runningState = 13;
-        continue;
-      case 13:
-        result = writeRingBuffer(s);
-        if (result !== 0) {
-          return result;
-        }
-        if (s.pos >= s.maxBackwardDistance) {
-          s.maxDistance = s.maxBackwardDistance;
-        }
-        if (s.pos >= s.ringBufferSize) {
-          if (s.pos > s.ringBufferSize) {
-            ringBuffer.copyWithin(0, s.ringBufferSize, s.pos);
-          }
-          s.pos = s.pos & ringBufferMask;
-          s.ringBufferBytesWritten = 0;
-        }
-        s.runningState = s.nextRunningState;
+        copyUncompressedData(s);
         continue;
       default:
-        return makeError(s, -28);
+        makeError(s, -28);
     }
   }
-  if (s.runningState !== 10) {
-    return makeError(s, -29);
-  }
   if (s.metaBlockLength < 0) {
-    return makeError(s, -10);
+    makeError(s, -10);
   }
-  result = jumpToByteBoundary(s);
-  if (result !== 0) {
-    return result;
-  }
-  result = checkHealth(s, 1);
-  if (result !== 0) {
-    return result;
-  }
-  return 1;
 }
 
 class Transforms {
@@ -1749,18 +1503,12 @@ function transformDictionaryWord(dst: Uint8Array | Int8Array, dstOffset: number,
   return offset - dstOffset;
 }
 
-function getNextKey(key: number, len: number): number {
-  let step: number = 1 << (len - 1);
-  while ((key & step) !== 0) {
-    step = step >> 1;
-  }
-  return (key & (step - 1)) + step;
-}
-function replicateValue(table: Int32Array, offset: number, step: number, end: number, item: number): void {
-  let pos: number = end;
-  while (pos > 0) {
-    pos -= step;
-    table[offset + pos] = item;
+// Tallies how many symbols have each code length, into _scratchCount
+function countCodeLengths(codeLengths: Int32Array, size: number): void {
+  const count: Int32Array = _scratchCount;
+  count.fill(0);
+  for (let sym = 0; sym < size; ++sym) {
+    count[codeLengths[sym]]++;
   }
 }
 function nextTableBitSize(count: Int32Array, len: number, rootBits: number): number {
@@ -1776,41 +1524,48 @@ function nextTableBitSize(count: Int32Array, len: number, rootBits: number): num
   }
   return bits - rootBits;
 }
-function buildHuffmanTable(tableGroup: Int32Array, tableIdx: number, rootBits: number, codeLengths: Int32Array, codeLengthsSize: number): number {
+// Builds a two-level table, returns its size. Entries store
+// symMap[mapOff + symbol]. Expects code-length counts in _scratchCount and
+// reads only the first codeLengthsSize lengths
+function buildHuffmanTable(tableGroup: Int32Array, tableIdx: number, rootBits: number, codeLengths: Int32Array, codeLengthsSize: number, symMap: Int32Array, mapOff: number): number {
   const tableOffset: number = tableGroup[tableIdx];
   const sorted: Int32Array = _scratchSorted;
   const count: Int32Array = _scratchCount;
   const offset: Int32Array = _scratchOffset;
-  count.fill(0);
-  offset.fill(0);
-  for (let sym = 0; sym < codeLengthsSize; ++sym) {
-    count[codeLengths[sym]]++;
-  }
   offset[1] = 0;
   for (let len = 1; len < 15; ++len) {
     offset[len + 1] = offset[len] + count[len];
   }
+  const numCoded: number = offset[15] + count[15];
   for (let sym = 0; sym < codeLengthsSize; ++sym) {
-    if (codeLengths[sym] !== 0) {
-      sorted[offset[codeLengths[sym]]++] = sym;
+    const len: number = codeLengths[sym];
+    if (len !== 0) {
+      sorted[offset[len]++] = symMap[mapOff + sym];
     }
   }
   let tableBits: number = rootBits;
   let tableSize: number = 1 << tableBits;
   let totalSize: number = tableSize;
-  if (offset[15] === 1) {
+  if (numCoded === 1) {
     tableGroup.fill(sorted[0], tableOffset, tableOffset + totalSize);
     return totalSize;
   }
+  // Codes go by length, then symbol. `key` is the code bit-reversed
   let key = 0;
   let symbol = 0;
   let step = 1;
   for (let len = 1; len <= rootBits; ++len) {
     step = step << 1;
-    while (count[len] > 0) {
-      replicateValue(tableGroup, tableOffset + key, step, tableSize, len << 16 | sorted[symbol++]);
-      key = getNextKey(key, len);
-      count[len]--;
+    for (let left: number = count[len]; left > 0; --left) {
+      const item: number = len << 24 | sorted[symbol++];
+      for (let pos: number = tableOffset + key, end: number = tableOffset + tableSize; pos < end; pos += step) {
+        tableGroup[pos] = item;
+      }
+      let bit: number = 1 << (len - 1);
+      while ((key & bit) !== 0) {
+        bit = bit >> 1;
+      }
+      key = (key & (bit - 1)) + bit;
     }
   }
   const mask: number = totalSize - 1;
@@ -1826,56 +1581,30 @@ function buildHuffmanTable(tableGroup: Int32Array, tableIdx: number, rootBits: n
         tableSize = 1 << tableBits;
         totalSize += tableSize;
         low = key & mask;
-        tableGroup[tableOffset + low] = (tableBits + rootBits) << 16 | (currentOffset - tableOffset - low);
+        tableGroup[tableOffset + low] = (tableBits + rootBits) << 24 | (currentOffset - tableOffset - low);
       }
-      replicateValue(tableGroup, currentOffset + (key >> rootBits), step, tableSize, (len - rootBits) << 16 | sorted[symbol++]);
-      key = getNextKey(key, len);
+      const item: number = (len - rootBits) << 24 | sorted[symbol++];
+      for (let pos: number = currentOffset + (key >> rootBits), end: number = currentOffset + tableSize; pos < end; pos += step) {
+        tableGroup[pos] = item;
+      }
+      let bit: number = 1 << (len - 1);
+      while ((key & bit) !== 0) {
+        bit = bit >> 1;
+      }
+      key = (key & (bit - 1)) + bit;
       count[len]--;
     }
   }
   return totalSize;
 }
 
-function readMoreInput(s: State): number {
-  if (s.endOfStreamReached !== 0) {
-    if (halfAvailable(s) >= -2) {
-      return 0;
-    }
-    return makeError(s, -16);
-  }
-  const readOffset: number = s.halfOffset << 1;
-  let bytesInBuffer: number = 4096 - readOffset;
-  s.byteBuffer.copyWithin(0, readOffset, 4096);
-  s.halfOffset = 0;
-  while (bytesInBuffer < 4096) {
-    const spaceLeft: number = 4096 - bytesInBuffer;
-    const len: number = readInput(s, s.byteBuffer, bytesInBuffer, spaceLeft);
-    if (len < -1) {
-      return len;
-    }
-    if (len <= 0) {
-      s.endOfStreamReached = 1;
-      s.tailBytes = bytesInBuffer;
-      bytesInBuffer += 1;
-      break;
-    }
-    bytesInBuffer += len;
-  }
-  bytesToNibbles(s, bytesInBuffer);
-  return 0;
-}
-function checkHealth(s: State, endOfStream: number): number {
-  if (s.endOfStreamReached === 0) {
-    return 0;
-  }
+// Called once the stream has been decoded: the reader must not have run past
+// the end of the input
+function checkHealth(s: State): void {
   const byteOffset: number = (s.halfOffset << 1) + ((s.bitOffset + 7) >> 3) - 4;
   if (byteOffset > s.tailBytes) {
-    return makeError(s, -13);
+    makeError(s, -13);
   }
-  if ((endOfStream !== 0) && (byteOffset !== s.tailBytes)) {
-    return makeError(s, -17);
-  }
-  return 0;
 }
 function readFewBits(s: State, n: number): number {
   const v: number = (s.accumulator32 >>> s.bitOffset) & ((1 << n) - 1);
@@ -1888,121 +1617,38 @@ function readManyBits(s: State, n: number): number {
   s.bitOffset -= 16;
   return low | (readFewBits(s, n - 16) << 16);
 }
-function initBitReader(s: State): number {
-  s.byteBuffer = new Int8Array(4160);
-  s.accumulator32 = 0;
+// The whole input is copied once into a zero-padded buffer whose halfwords
+// the bit reader loads directly
+function initBitReader(s: State, input: Uint8Array | Int8Array): void {
+  const length: number = input.length;
+  // Positions in the input are kept as 32-bit integers
+  if (length > 0x7FFF0000) {
+    throw new Error('Brotli input over 2 GB is not supported');
+  }
+  const halves: number = (length + 1) >> 1;
+  const bytes = new Uint8Array((halves + INPUT_PAD_HALVES) << 1);
+  bytes.set(input, 0);
+  s.bytes = bytes;
+  s.tailBytes = length;
+  s.halfLimit = halves + INPUT_OVERRUN_HALVES;
   if (IS_LITTLE_ENDIAN) {
-    // Share underlying ArrayBuffer: shortBuffer views the same bytes as byteBuffer.
-    // On LE, Int16Array and Uint16Array views read identical bit patterns,
-    // so bytesToNibbles becomes a no-op — data written to byteBuffer is
-    // immediately visible through shortBuffer without copying.
-    s.shortBuffer = new Int16Array(s.byteBuffer.buffer, s.byteBuffer.byteOffset, 2080);
+    s.shortBuffer = new Int16Array(bytes.buffer);
   } else {
-    s.shortBuffer = new Int16Array(2080);
-  }
-  s.bitOffset = 32;
-  s.halfOffset = 2048;
-  s.endOfStreamReached = 0;
-  return prepare(s);
-}
-function prepare(s: State): number {
-  if (s.halfOffset > 2030) {
-    const result: number = readMoreInput(s);
-    if (result !== 0) {
-      return result;
+    const shortBuffer = new Int16Array(halves + INPUT_PAD_HALVES);
+    for (let i = 0; i < halves; ++i) {
+      shortBuffer[i] = bytes[i * 2] | (bytes[(i * 2) + 1] << 8);
     }
+    s.shortBuffer = shortBuffer;
   }
-  let health: number = checkHealth(s, 0);
-  if (health !== 0) {
-    return health;
-  }
-  s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
-  s.bitOffset -= 16;
-  s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
-  s.bitOffset -= 16;
-  return 0;
+  seekInput(s, 0);
 }
-function reload(s: State): number {
-  if (s.bitOffset === 32) {
-    return prepare(s);
-  }
-  return 0;
-}
-function jumpToByteBoundary(s: State): number {
+function jumpToByteBoundary(s: State): void {
   const padding: number = (32 - s.bitOffset) & 7;
   if (padding !== 0) {
     const paddingBits: number = readFewBits(s, padding);
     if (paddingBits !== 0) {
-      return makeError(s, -5);
+      makeError(s, -5);
     }
-  }
-  return 0;
-}
-function halfAvailable(s: State): number {
-  let limit = 2048;
-  if (s.endOfStreamReached !== 0) {
-    limit = (s.tailBytes + 1) >> 1;
-  }
-  return limit - s.halfOffset;
-}
-function copyRawBytes(s: State, data: Uint8Array | Int8Array, offset: number, length: number): number {
-  let pos: number = offset;
-  let len: number = length;
-  if ((s.bitOffset & 7) !== 0) {
-    return makeError(s, -30);
-  }
-  while ((s.bitOffset !== 32) && (len !== 0)) {
-    data[pos++] = s.accumulator32 >>> s.bitOffset;
-    s.bitOffset += 8;
-    len--;
-  }
-  if (len === 0) {
-    return 0;
-  }
-  const copyNibbles: number = Math.min(halfAvailable(s), len >> 1);
-  if (copyNibbles > 0) {
-    const readOffset: number = s.halfOffset << 1;
-    const delta: number = copyNibbles << 1;
-    data.set(s.byteBuffer.subarray(readOffset, readOffset + delta), pos);
-    pos += delta;
-    len -= delta;
-    s.halfOffset += copyNibbles;
-  }
-  if (len === 0) {
-    return 0;
-  }
-  if (halfAvailable(s) > 0) {
-    if (s.bitOffset >= 16) {
-      s.accumulator32 = (s.shortBuffer[s.halfOffset++] << 16) | (s.accumulator32 >>> 16);
-      s.bitOffset -= 16;
-    }
-    while (len !== 0) {
-      data[pos++] = s.accumulator32 >>> s.bitOffset;
-      s.bitOffset += 8;
-      len--;
-    }
-    return checkHealth(s, 0);
-  }
-  while (len > 0) {
-    const chunkLen: number = readInput(s, data, pos, len);
-    if (chunkLen < -1) {
-      return chunkLen;
-    }
-    if (chunkLen <= 0) {
-      return makeError(s, -16);
-    }
-    pos += chunkLen;
-    len -= chunkLen;
-  }
-  return 0;
-}
-function bytesToNibbles(s: State, byteLen: number): void {
-  if (IS_LITTLE_ENDIAN) return; // shortBuffer shares byteBuffer's ArrayBuffer
-  const halfLen: number = byteLen >> 1;
-  const shortBuffer: Int16Array = s.shortBuffer;
-  const byteBuffer: Int8Array = s.byteBuffer;
-  for (let i = 0; i < halfLen; ++i) {
-    shortBuffer[i] = (byteBuffer[i * 2] & 0xFF) | ((byteBuffer[(i * 2) + 1] & 0xFF) << 8);
   }
 }
 
@@ -2042,117 +1688,118 @@ function unpackLookupTable(lookup: Int32Array, utfMap: string, utfRle: string): 
   unpackLookupTable(LOOKUP, "         !!  !                  \"#$##%#$&'##(#)#++++++++++((&*'##,---,---,-----,-----,-----&#'###.///.///./////./////./////&#'# ", "A/*  ':  & : $  \x81 @");
 }
 
+// PK[mode << 8 | byte] = context2 << 16 | context1 << 8 | byte: what the byte
+// adds to the next literal's context and to the one after. Literal tables
+// store this, so decoding a literal yields the next context
+const PK = new Int32Array(1024);
+for (let mode = 0; mode < 4; ++mode) {
+  for (let b = 0; b < 256; ++b) {
+    PK[(mode << 8) | b] = (LOOKUP[(mode << 9) + 256 + b] << 16) | (LOOKUP[(mode << 9) + b] << 8) | b;
+  }
+}
+
 class State {
-  ringBuffer: Uint8Array = new Uint8Array(0);
-  contextModes = new Int8Array(0);
-  contextMap = new Int8Array(0);
-  distContextMap = new Int8Array(0);
-  distExtraBits = new Int8Array(0);
-  output: Uint8Array = new Uint8Array(0);
-  byteBuffer = new Int8Array(0);
-  shortBuffer = new Int16Array(0);
-  rings = new Int32Array(0);
-  blockTrees = new Int32Array(0);
-  literalTreeGroup = new Int32Array(0);
-  commandTreeGroup = new Int32Array(0);
-  distanceTreeGroup = new Int32Array(0);
-  distOffset = new Int32Array(0);
-  contextTreeBase = new Int32Array(64);
-  runningState = 0;
-  nextRunningState = 0;
+  // Input
+  bytes: Uint8Array = EMPTY_U8;
+  shortBuffer: Int16Array = EMPTY_I16;
   accumulator32 = 0;
   bitOffset = 0;
   halfOffset = 0;
+  halfLimit = 0;
   tailBytes = 0;
-  endOfStreamReached = 0;
+  // Output
+  out: Uint8Array = EMPTY_U8;
+  outView: DataView = EMPTY_VIEW;
+  pos = 0;
+  maxOutputSize = -1;
+  // Metablock
+  runningState = 0;
   metaBlockLength = 0;
   inputEnd = 0;
   isUncompressed = 0;
   isMetadata = 0;
+  isLargeWindow = 0;
+  maxBackwardDistance = 0;
+  contextModes: Int8Array = EMPTY_I8;
+  contextMap: Uint8Array = EMPTY_U8;
+  dctb: Int32Array = EMPTY_I32;
+  distExtraBits: Int8Array = EMPTY_I8;
+  distOffset: Int32Array = EMPTY_I32;
+  rings: Int32Array;
+  blockTrees: Int32Array = EMPTY_I32;
+  literalTreeGroup: Int32Array = EMPTY_I32;
+  commandTreeGroup: Int32Array = EMPTY_I32;
+  distanceTreeGroup: Int32Array = EMPTY_I32;
+  ctb: Int32Array = EMPTY_I32;
+  ctbOff = 0;
+  pkOff = 0;
+  // Per literal block type: 1 if all its contexts select the same tree
+  plainTypes: Uint8Array = EMPTY_U8;
+  literalPlain = 0;
   literalBlockLength = 0;
   numLiteralBlockTypes = 0;
   commandBlockLength = 0;
   numCommandBlockTypes = 0;
   distanceBlockLength = 0;
   numDistanceBlockTypes = 0;
-  pos = 0;
-  maxDistance = 0;
-  distRbIdx = 0;
-  trivialLiteralContext = 0;
-  literalTreeIdx = 0;
   commandTreeIdx = 0;
-  j = 0;
-  insertLength = 0;
-  contextMapSlice = 0;
   distContextMapSlice = 0;
-  contextLookupOffset1 = 0;
-  contextLookupOffset2 = 0;
-  distanceCode = 0;
   numDirectDistanceCodes = 0;
   distancePostfixBits = 0;
-  distance = 0;
+  distRbIdx = 3;
+  // The command in progress, between decodeCommands calls
+  phase = 0;
+  j = 0;
+  insertLength = 0;
   copyLength = 0;
-  maxBackwardDistance = 0;
-  maxRingBufferSize = 0;
-  ringBufferSize = 0;
-  expectedTotalSize = 0;
-  outputOffset = 0;
-  outputLength = 0;
-  outputUsed = 0;
-  ringBufferBytesWritten = 0;
-  ringBufferBytesReady = 0;
-  isEager = 0;
-  isLargeWindow = 0;
+  distanceCode = 0;
+  distance = 0;
+  // Distance symbol of a dictionary reference: 0 or less if last distance reused
+  distanceSymbol = 0;
+  // Custom dictionary
   cdNumChunks = 0;
   cdTotalSize = 0;
-  cdBrIndex = 0;
-  cdBrOffset = 0;
-  cdBrLength = 0;
-  cdBrCopied = 0;
-  cdChunks = new Array(0);
-  cdChunkOffsets = new Int32Array(0);
+  cdChunks: (Uint8Array | Int8Array)[] = [];
+  cdChunkOffsets: Int32Array = EMPTY_I32;
   cdBlockBits = 0;
-  cdBlockMap = new Int8Array(0);
-  input = new InputStream(new Int8Array(0));
+  cdBlockMap: Int8Array = EMPTY_I8;
   constructor () {
-    this.ringBuffer = new Uint8Array(0);
-    this.rings = new Int32Array(10);
-    this.rings[0] = 16;
-    this.rings[1] = 15;
-    this.rings[2] = 11;
-    this.rings[3] = 4;
+    const rings = new Int32Array(10);
+    rings[0] = 16;
+    rings[1] = 15;
+    rings[2] = 11;
+    rings[3] = 4;
+    this.rings = rings;
   }
 }
 
-let data: Int8Array = new Int8Array(0);
+// Fixed-size tables, shared by every decode: decoding is never nested
+const BLOCK_TREES = new Int32Array(3091);
+const DIST_EXTRA_BITS = new Int8Array(MAX_DISTANCE_ALPHABET_LIMIT);
+const DIST_OFFSET = new Int32Array(MAX_DISTANCE_ALPHABET_LIMIT);
+
+type ByteBuffer = Uint8Array | Int8Array;
+
+let data: Uint8Array = EMPTY_U8;
 const offsets = new Int32Array(32);
 const sizeBits = new Int32Array(32);
 
-// Dictionary is brotli-compressed; decompressed on first use
+// The dictionary is set up the first time a stream refers to it
 let dictionaryInitialized = false;
 function ensureDictionary(): void {
   if (dictionaryInitialized) return;
-  dictionaryInitialized = true;
-  
-  const binary = atob(compressedDictionary);
-  const compressed = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i++) {
-    compressed[i] = binary.charCodeAt(i);
-  }
-  
-  const dict = brotliDecode(compressed);
-  const dictData = new Int8Array(dict.buffer, dict.byteOffset, dict.byteLength);
-  
+
   const dictSizeBits = new Int32Array([
     0, 0, 0, 0, 10, 10, 11, 11, 10, 10,
     10, 10, 10, 9, 9, 8, 7, 7, 8, 7,
     7, 6, 6, 5, 5
   ]);
-  
-  setData(dictData, dictSizeBits);
+
+  setData(getDictionary(), dictSizeBits);
+  dictionaryInitialized = true;
 }
 
-function setData(newData: ByteBuffer, newSizeBits: Int32Array): void {
+function setData(newData: Uint8Array, newSizeBits: Int32Array): void {
   const dictionaryOffsets: Int32Array = offsets;
   const dictionarySizeBits: Int32Array = sizeBits;
   for (let i = 0; i < newSizeBits.length; ++i) {
@@ -2169,31 +1816,7 @@ function setData(newData: ByteBuffer, newSizeBits: Int32Array): void {
   for (let i: number = newSizeBits.length; i < 32; ++i) {
     dictionaryOffsets[i] = pos;
   }
-  data = newData as Int8Array;
-}
-
-
-class InputStream {
-  data: Uint8Array | Int8Array = new Uint8Array(0);
-  offset = 0;
-  constructor (data: Uint8Array | Int8Array) {
-    this.data = data;
-  }
-}
-
-function readInput(s: State, dst: Uint8Array | Int8Array, offset: number, length: number): number {
-  if (s.input === null) {
-    return -1;
-  }
-  const src: InputStream = s.input;
-  const end: number = Math.min(src.offset + length, src.data.length);
-  const bytesRead: number = end - src.offset;
-  dst.set(src.data.subarray(src.offset, end), offset);
-  src.offset += bytesRead;
-  return bytesRead;
-}
-function closeInput(s: State): void {
-  s.input = new InputStream(new Int8Array(0));
+  data = newData;
 }
 
 function toUtf8Runes(src: string): Int32Array {
@@ -2204,19 +1827,9 @@ function toUtf8Runes(src: string): Int32Array {
   }
   return result;
 }
-function makeError(s: State, code: number): number {
-  if (code >= 0) {
-    return code;
-  }
-  if (s.runningState >= 0) {
-    s.runningState = code;
-  }
+function makeError(_s: State | null, code: number): never {
   throw new Error("Brotli error code: " + code);
 }
-
-/* GENERATED CODE END */
-
-type ByteBuffer = Int8Array;
 
 /**
  * Peek at brotli header to determine decoded size without allocating a State.
@@ -2268,61 +1881,40 @@ export function peekDecodedSize(bytes: Uint8Array | Int8Array): number {
 export function brotliDecode(
     bytes: Uint8Array | Int8Array, options?: BrotliDecodeOptions): Uint8Array {
   const s = new State();
-  s.input = new InputStream(bytes);
-  initState(s);
+  s.blockTrees = BLOCK_TREES;
+  s.distExtraBits = DIST_EXTRA_BITS;
+  s.distOffset = DIST_OFFSET;
+  s.blockTrees[0] = 7;
+  initBitReader(s, bytes);
+
+  let outputSize = -1;
   if (options) {
     const customDictionary = options.customDictionary;
     if (customDictionary) attachDictionaryChunk(s, customDictionary);
+    if (options.outputSize !== undefined && options.outputSize > 0) outputSize = options.outputSize;
+    if (options.maxOutputSize !== undefined) s.maxOutputSize = options.maxOutputSize;
+  }
+  if (outputSize > 0) {
+    s.out = new Uint8Array(outputSize);
+    s.outView = new DataView(s.out.buffer);
   }
 
-  const outputSize = options?.outputSize;
+  decompress(s);
 
-  // Pre-allocated output when size is known
-  if (outputSize !== undefined && outputSize > 0) {
-    const result = new Uint8Array(outputSize);
-    s.output = result;
-    s.outputOffset = 0;
-    s.outputLength = outputSize;
-    s.outputUsed = 0;
-    decompress(s);
-    close(s);
-    closeInput(s);
-    return result;
+  // As the reference decoder: padding bits zero, end inside the input,
+  // trailing bytes ignored
+  jumpToByteBoundary(s);
+  checkHealth(s);
+
+  const produced: number = s.pos;
+  if (outputSize < 0) {
+    // An empty result is a new array, never the shared placeholder
+    return produced === s.out.length && produced !== 0 ? s.out : s.out.slice(0, produced);
   }
-  
-  // Chunked output with exponential growth when size unknown
-  let totalOutput = 0;
-  let chunkSize = 16384;
-  const chunks: Uint8Array[] = [];
-  const chunkSizes: number[] = [];
-  while (true) {
-    const chunk = new Uint8Array(chunkSize);
-    chunks.push(chunk);
-    chunkSizes.push(chunkSize);
-    s.output = chunk;
-    s.outputOffset = 0;
-    s.outputLength = chunkSize;
-    s.outputUsed = 0;
-    decompress(s);
-    totalOutput += s.outputUsed;
-    if (s.outputUsed < chunkSize) break;
-    if (chunkSize < 4194304) chunkSize *= 2; // cap at 4MB
+  // Caller-given size: the result has it
+  const out: Uint8Array = s.out.length === outputSize ? s.out : s.out.slice(0, outputSize);
+  if (produced < outputSize) {
+    out.fill(0, produced);
   }
-  close(s);
-  closeInput(s);
-  const result = new Uint8Array(totalOutput);
-  let offset = 0;
-  for (let i = 0; i < chunks.length; ++i) {
-    const chunk: Uint8Array = chunks[i];
-    const sz: number = chunkSizes[i];
-    const end: number = Math.min(totalOutput, offset + sz);
-    const len: number = end - offset;
-    if (len < sz) {
-      result.set(chunk.subarray(0, len), offset);
-    } else {
-      result.set(chunk, offset);
-    }
-    offset += len;
-  }
-  return result;
+  return out;
 }

@@ -1,11 +1,9 @@
 // The shared brotli static dictionary, as the encoder sees it.
 //
-// It ships brotli-compressed, so reading it requires the decoder. That is what
-// puts the decoder in the encode-only bundle. The decode-only bundle is
-// unaffected: nothing under decode/ imports this
+// Same bytes the decoder uses, so a bundle with both carries them once.
+// Nothing under decode/ imports this
 
-import { compressedDictionary } from '../decode/dictionary-bin'
-import { brotliDecode } from '../decode/decode'
+import { getDictionary } from '../decode/dictionary'
 
 // Number of dictionary words of each length is 1 << SIZE_BITS_BY_LENGTH[len].
 // Lengths 0-3 have no words: brotli dictionary words are 4..24 bytes
@@ -32,19 +30,9 @@ export const OFFSETS_BY_LENGTH = new Uint32Array(32)
   }
 }
 
-let dictionaryData: Uint8Array | null = null
-
-// Inflated on first use so merely importing the encoder stays cheap
+// Built on first use. Shared with the decoder: do not write to it
 export function getDictionaryData(): Uint8Array {
-  if (dictionaryData === null) {
-    const binary = atob(compressedDictionary)
-    const compressed = new Uint8Array(binary.length)
-    for (let i = 0; i < binary.length; i++) {
-      compressed[i] = binary.charCodeAt(i)
-    }
-    dictionaryData = brotliDecode(compressed)
-  }
-  return dictionaryData
+  return getDictionary()
 }
 
 export function numWordsOfLength(length: number): number {
