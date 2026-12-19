@@ -431,6 +431,130 @@ describe('decoding reference encoder output', () => {
   })
 })
 
+// Streams the reference encoder in node:zlib cannot produce. They come from
+// scripts/gen-test-fixtures.mjs, which also says how each was made
+describe('decoder paths outside the reference encoder', () => {
+  const decoderFixtures = join(__dirname, 'fixtures', 'decoder')
+  const alice = readFileSync(join(__dirname, 'fixtures', 'vectors', 'alice29.txt'))
+  const font = readFileSync(join(__dirname, '..', 'bench', 'fixtures', 'enc-ttf.bin'))
+
+  for (const quality of [5, 11]) {
+    it(`decodes a custom-dictionary stream from the reference CLI at quality ${quality}`, () => {
+      const stream = new Uint8Array(readFileSync(join(decoderFixtures, `custom-dict-q${quality}.br`)))
+      const customDictionary = new Uint8Array(alice.subarray(0, 20000))
+      const decoded = brotliDecode(stream, { customDictionary })
+      expect(Buffer.compare(Buffer.from(decoded), alice.subarray(20000, 50000))).toBe(0)
+    })
+  }
+
+  it('decodes literal block types that use different context modes', () => {
+    const stream = new Uint8Array(readFileSync(join(decoderFixtures, 'mixed-context-modes.br')))
+    const expected = Buffer.concat([alice.subarray(0, 24000), font.subarray(4000, 28000), alice.subarray(60000, 84000)])
+    expect(Buffer.compare(Buffer.from(brotliDecode(stream)), expected)).toBe(0)
+  })
+
+  it('rejects a stream cut short at every length', () => {
+    const input = alice.subarray(0, 3000)
+    const stream = new Uint8Array(zlib.brotliCompressSync(input))
+    for (let length = 0; length < stream.length; length++) {
+      expect(() => brotliDecode(stream.subarray(0, length)), `cut to ${length} bytes`).toThrow()
+    }
+  })
+
+  // Damaged input ends in an Error or a result, and matches the reference
+  // decoder on which
+  it('survives damaged streams', () => {
+    let seed = 2026
+    const int = (n: number) => {
+      seed = (seed + 0x6d2b79f5) | 0
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed)
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t
+      return Math.floor(((t ^ (t >>> 14)) >>> 0) / 4294967296 * n)
+    }
+    const sources = [alice.subarray(0, 20000), font.subarray(0, 30000), Buffer.alloc(20000, 7)]
+    const streams: Uint8Array[] = []
+    for (const source of sources) {
+      for (const quality of [1, 5, 11]) {
+        for (const lgwin of [10, 22]) {
+          streams.push(new Uint8Array(zlib.brotliCompressSync(source, {
+            params: {
+              [zlib.constants.BROTLI_PARAM_QUALITY]: quality,
+              [zlib.constants.BROTLI_PARAM_LGWIN]: lgwin,
+            },
+          })))
+        }
+      }
+    }
+    for (let n = 0; n < 3000; n++) {
+      let damaged = streams[int(streams.length)].slice()
+      const kind = int(4)
+      if (kind === 0) damaged[int(damaged.length)] ^= 1 << int(8)
+      else if (kind === 1) for (let k = 1 + int(4); k > 0; k--) damaged[int(damaged.length)] = int(256)
+      else if (kind === 2) damaged = damaged.subarray(0, int(damaged.length))
+      else damaged[int(Math.min(damaged.length, 40))] = int(256)
+
+      let decoded: Uint8Array | null = null
+      try {
+        decoded = brotliDecode(damaged, { maxOutputSize: 32 << 20 })
+      } catch (err) {
+        expect(err, `case ${n}`).toBeInstanceOf(Error)
+        expect((err as Error).message, `case ${n}`).toMatch(/^Brotli error code: -\d+$|exceeds limit/)
+      }
+      let reference: Buffer | null = null
+      try {
+        reference = zlib.brotliDecompressSync(damaged, { maxOutputLength: 32 << 20 })
+      } catch {
+        // The reference decoder rejects it; nothing to compare
+      }
+      expect(decoded === null, `case ${n}: accepted by one decoder only`).toBe(reference === null)
+      if (decoded !== null && reference !== null) {
+        expect(Buffer.compare(Buffer.from(decoded), reference), `case ${n}`).toBe(0)
+      }
+    }
+  })
+
+  it('ignores bytes after the end of the stream, as the reference decoder does', () => {
+    const input = alice.subarray(0, 5000)
+    for (const quality of [1, 11]) {
+      const stream = zlib.brotliCompressSync(input, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: quality } })
+      const padded = new Uint8Array(Buffer.concat([stream, Buffer.alloc(9000, 0xA5)]))
+      expect(Buffer.compare(Buffer.from(brotliDecode(padded)), input)).toBe(0)
+    }
+  })
+
+  it('returns a separate array for each empty result', () => {
+    const stream = new Uint8Array(zlib.brotliCompressSync(Buffer.alloc(0)))
+    const a = brotliDecode(stream)
+    const b = brotliDecode(stream)
+    expect(a.length).toBe(0)
+    expect(a).not.toBe(b)
+    expect(a.buffer).not.toBe(b.buffer)
+  })
+
+  it('returns the caller-given size whatever the stream holds', () => {
+    const input = alice.subarray(0, 5000)
+    const stream = new Uint8Array(zlib.brotliCompressSync(input))
+    const shorter = brotliDecode(stream, 1000)
+    expect(Buffer.compare(Buffer.from(shorter), input.subarray(0, 1000))).toBe(0)
+    const longer = brotliDecode(stream, 6000)
+    expect(longer.length).toBe(6000)
+    expect(Buffer.compare(Buffer.from(longer.subarray(0, 5000)), input)).toBe(0)
+    expect(longer.subarray(5000).every(b => b === 0)).toBe(true)
+  })
+})
+
+describe('static dictionary data', () => {
+  // SHA-256 of dictionary.bin in the reference implementation
+  it('matches the reference dictionary', async () => {
+    const { getDictionary } = await import('../src/decode/dictionary')
+    const { createHash } = await import('crypto')
+    const dictionary = getDictionary()
+    expect(dictionary.length).toBe(122784)
+    expect(createHash('sha256').update(dictionary).digest('hex'))
+      .toBe('20e42eb1b511c21806d4d227d07e5dd06877d8ce7b3a817f378f313653f35c70')
+  })
+})
+
 // The build without the static dictionary is the same encoder handed no
 // dictionary. Its output must stand on its own with any decoder
 describe('encoder without the static dictionary', () => {
